@@ -1,3 +1,5 @@
+import { parse as parseSemver } from "semver";
+
 export interface OwnershipRules {
   /** Exact npm package -> GitHub repo overrides, e.g. { "@org/pkg": "org/repo" } */
   ownedPackages?: Record<string, string>;
@@ -99,75 +101,55 @@ export function ownershipRulesFromScopes(
   return { ownedScopes, ownedPackages };
 }
 
-export function parseSemver(v: string): [number, number, number] | null {
-  let clean = v.trim().replace(/^[v^~]+/, "");
-  const suffixIdx = clean.search(/[-+]/);
-  if (suffixIdx >= 0) {
-    clean = clean.slice(0, suffixIdx);
-  }
-  const parts = clean.split(".");
-  if (parts.length < 2) return null;
-
-  const nums: [number, number, number] = [0, 0, 0];
-  for (let i = 0; i < 3 && i < parts.length; i++) {
-    const n = Number(parts[i]);
-    if (!Number.isInteger(n) || n < 0) return null;
-    nums[i] = n;
-  }
-  return nums;
-}
-
-export function compareSemver(
-  a: [number, number, number],
-  b: [number, number, number],
-): number {
-  for (let i = 0; i < 3; i++) {
-    if (a[i]! !== b[i]!) return a[i]! - b[i]!;
-  }
-  return 0;
-}
-
 export function maxSemverVersion(a: string, b: string): string {
   if (!a) return b;
   if (!b) return a;
   const va = parseSemver(a);
   const vb = parseSemver(b);
-  if (va && vb && compareSemver(vb, va) > 0) {
-    return b;
-  }
-  return a;
+  // An uncomparable minimum must not disappear when several findings are merged.
+  if (!va) return a;
+  if (!vb) return b;
+  return vb.compare(va) > 0 ? b : a;
 }
 
 export function classifySemverUpgrade(fromVer: string, toVer: string): UpgradeKind {
   const f = parseSemver(fromVer);
   const t = parseSemver(toVer);
   if (!f || !t) return "unknown";
-  if (t[0] !== f[0]) return "major";
-  if (t[1] !== f[1]) return "minor";
-  if (t[2] !== f[2]) return "patch";
-  return "same";
+  if (t.major !== f.major) return "major";
+  if (t.minor !== f.minor) return "minor";
+  return t.compare(f) === 0 ? "same" : "patch";
+}
+
+export type LockfileVersionIndex = Map<string, Set<string | null>>;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
- * Parses an npm v2/v3 `package-lock.json` and returns a map of
- * `packageName -> sorted resolved versions[]`, or `null` if invalid/unsupported.
+ * A null index means invalid/unsupported; a null version means present but unresolved.
  */
 export function indexLockfilePackageVersions(
   lockfileText: string,
-): Map<string, string[]> | null {
-  let doc: LockfileDoc;
+): LockfileVersionIndex | null {
+  let doc: unknown;
   try {
-    doc = JSON.parse(lockfileText) as LockfileDoc;
+    doc = JSON.parse(lockfileText);
   } catch {
     return null;
   }
-  if (!doc || typeof doc !== "object" || !doc.packages || typeof doc.packages !== "object") {
+  if (!isRecord(doc) || (doc.lockfileVersion !== 2 && doc.lockfileVersion !== 3) ||
+      !isRecord(doc.packages) || !isRecord(doc.packages[""])) {
     return null;
   }
 
-  const versionsByPkg = new Map<string, Set<string>>();
+  const versionsByPkg: LockfileVersionIndex = new Map();
   for (const [pkgPath, entry] of Object.entries(doc.packages)) {
-    if (!pkgPath || !entry || typeof entry !== "object") continue;
+    if (!pkgPath) continue;
+    if (!isRecord(entry) || (entry.name !== undefined && typeof entry.name !== "string")) {
+      return null;
+    }
     let name = entry.name?.trim();
     if (!name) {
       const idx = pkgPath.lastIndexOf("node_modules/");
@@ -175,25 +157,22 @@ export function indexLockfilePackageVersions(
         name = pkgPath.slice(idx + "node_modules/".length);
       }
     }
-    const ver = entry.version?.trim();
-    if (!name || !ver) continue;
+    if (!name) continue;
 
     let set = versionsByPkg.get(name);
     if (!set) {
-      set = new Set<string>();
+      set = new Set();
       versionsByPkg.set(name, set);
     }
-    set.add(ver);
+    set.add(typeof entry.version === "string" ? entry.version.trim() || null : null);
   }
-
-  const out = new Map<string, string[]>();
-  for (const [name, set] of versionsByPkg.entries()) {
-    out.set(name, [...set].sort());
-  }
-  return out;
+  return versionsByPkg;
 }
 
+export type LockfileCheckStatus = "passed" | "failed" | "unverifiable";
+
 export interface LockfileVersionSatisfaction {
+  status: LockfileCheckStatus;
   satisfied: boolean;
   resolvedVersions: string[];
   note: string;
@@ -206,48 +185,61 @@ export interface LockfileVersionSatisfaction {
  * - Missing/unparseable fixVersion while package is still present -> not satisfied (conservative)
  */
 export function checkPackageSatisfiedInLockfile(
-  lockfileIndex: Map<string, string[]>,
+  lockfileIndex: LockfileVersionIndex,
   component: string,
   fixVersion: string | null | undefined,
 ): LockfileVersionSatisfaction {
-  const resolved = lockfileIndex.get(component) ?? [];
-  if (resolved.length === 0) {
+  const versions = lockfileIndex.get(component);
+  if (!versions) {
     return {
+      status: "passed",
       satisfied: true,
       resolvedVersions: [],
-      note: "Package is no longer present in target branch package-lock.json.",
+      note: "Package is no longer present in package-lock.json.",
     };
   }
 
+  const resolved = [...versions].filter((v) => v !== null).sort();
   const expected = fixVersion?.trim() || null;
-  if (!expected) {
-    return {
-      satisfied: false,
-      resolvedVersions: resolved,
-      note: "Package is still present in target branch and no minimum fixVersion was specified.",
-    };
-  }
-
-  const expectedSemver = parseSemver(expected);
+  const expectedSemver = expected && parseSemver(expected);
   if (!expectedSemver) {
     return {
+      status: "unverifiable",
       satisfied: false,
       resolvedVersions: resolved,
-      note: `Unable to compare resolved version(s) against non-semver fixVersion "${expected}".`,
+      note: expected
+        ? `Cannot verify against non-SemVer fixVersion "${expected}".`
+        : "Package is still present and no minimum fixVersion was specified.",
     };
   }
 
-  const allSatisfied = resolved.every((ver) => {
+  let unknownVersion = versions.has(null);
+  const belowMinimum = resolved.filter((ver) => {
     const parsed = parseSemver(ver);
-    return parsed !== null && compareSemver(parsed, expectedSemver) >= 0;
+    if (!parsed) unknownVersion = true;
+    return parsed !== null && parsed.compare(expectedSemver) < 0;
   });
-
+  if (belowMinimum.length > 0) {
+    return {
+      status: "failed",
+      satisfied: false,
+      resolvedVersions: resolved,
+      note: `Found vulnerable version(s) ${belowMinimum.join(", ")} < ${expected}.`,
+    };
+  }
+  if (unknownVersion) {
+    return {
+      status: "unverifiable",
+      satisfied: false,
+      resolvedVersions: resolved,
+      note: "At least one installed copy has a missing or non-SemVer version.",
+    };
+  }
   return {
-    satisfied: allSatisfied,
+    status: "passed",
+    satisfied: true,
     resolvedVersions: resolved,
-    note: allSatisfied
-      ? `Target branch lockfile already satisfies >= ${expected} (resolved: ${resolved.join(", ")}).`
-      : `Target branch lockfile still contains version(s) below ${expected} (resolved: ${resolved.join(", ")}).`,
+    note: `All resolved versions (${resolved.join(", ")}) satisfy >= ${expected}.`,
   };
 }
 

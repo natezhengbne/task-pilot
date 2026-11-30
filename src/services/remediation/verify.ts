@@ -17,7 +17,7 @@ import {
   type RemediationVerificationResult,
   type StructuredRemediationOutput,
 } from "../../domain/remediation.ts";
-import { compareSemver, parseSemver } from "../npm/lockfile.ts";
+import { checkPackageSatisfiedInLockfile, indexLockfilePackageVersions } from "../npm/lockfile.ts";
 import { runCommand } from "../../shared/exec.ts";
 import { loadDefaultOwnershipRules } from "../../shared/ownership-config.ts";
 import { ensureRunDir, saveRunArtifact } from "../../shared/runs.ts";
@@ -59,103 +59,28 @@ function tail(text: string, maxChars = 2000): string {
  * package in the plan is either removed or resolved to `>= fixVersion`.
  */
 export function verifyLockfileContent(
-  lockfileText: string,
+  lockfileText: string | null,
   plan: RemediationPlan,
 ): LockfilePackageVerification[] {
-  let doc: {
-    packages?: Record<string, { name?: string; version?: string }>;
-  };
-  try {
-    doc = JSON.parse(lockfileText) as typeof doc;
-  } catch {
-    return plan.packages.map((pkg) => ({
-      component: pkg.component,
-      expectedFixVersion: pkg.fixVersion,
-      resolvedVersions: [],
-      satisfied: false,
-      note: "Failed to parse package-lock.json as valid JSON.",
-    }));
-  }
-
-  const packages = doc.packages ?? {};
-  const versionsByPkg = new Map<string, Set<string>>();
-
-  for (const [pkgPath, entry] of Object.entries(packages)) {
-    if (!pkgPath) continue;
-    let name = entry.name?.trim();
-    if (!name) {
-      const idx = pkgPath.lastIndexOf("node_modules/");
-      if (idx >= 0) {
-        name = pkgPath.slice(idx + "node_modules/".length);
-      }
-    }
-    const ver = entry.version?.trim();
-    if (!name || !ver) continue;
-
-    let set = versionsByPkg.get(name);
-    if (!set) {
-      set = new Set<string>();
-      versionsByPkg.set(name, set);
-    }
-    set.add(ver);
-  }
-
+  const index = lockfileText === null ? null : indexLockfilePackageVersions(lockfileText);
   return plan.packages.map((pkg) => {
-    const resolved = [...(versionsByPkg.get(pkg.component) ?? [])].sort();
-    const expected = pkg.fixVersion?.trim() || null;
-
-    if (resolved.length === 0) {
+    const expectedFixVersion = pkg.fixVersion?.trim() || null;
+    if (!index) {
       return {
         component: pkg.component,
-        expectedFixVersion: expected,
+        expectedFixVersion,
         resolvedVersions: [],
-        satisfied: true,
-        note: "Package no longer present in package-lock.json (transitive dependency eliminated).",
-      };
-    }
-
-    if (!expected) {
-      return {
-        component: pkg.component,
-        expectedFixVersion: null,
-        resolvedVersions: resolved,
-        satisfied: true,
-        note: "No explicit fixVersion specified; package resolved in lockfile.",
-      };
-    }
-
-    const expectedSemver = parseSemver(expected);
-    if (!expectedSemver) {
-      return {
-        component: pkg.component,
-        expectedFixVersion: expected,
-        resolvedVersions: resolved,
-        satisfied: true,
-        note: `Non-SemVer fixVersion '${expected}'; manual confirmation recommended.`,
-      };
-    }
-
-    const failing = resolved.filter((v) => {
-      const sv = parseSemver(v);
-      return !sv || compareSemver(sv, expectedSemver) < 0;
-    });
-
-    if (failing.length > 0) {
-      return {
-        component: pkg.component,
-        expectedFixVersion: expected,
-        resolvedVersions: resolved,
+        status: "unverifiable",
         satisfied: false,
-        note: `Found vulnerable version(s) ${failing.join(", ")} < ${expected}.`,
+        note: lockfileText === null
+          ? "Missing package-lock.json."
+          : "Invalid or unsupported package-lock.json; expected an npm v2/v3 lockfile with a packages map.",
       };
     }
-
     return {
       component: pkg.component,
-      expectedFixVersion: expected,
-      resolvedVersions: resolved,
-      satisfied: true,
-      note: `All resolved versions (${resolved.join(", ")}) satisfy >= ${expected}.`,
+      expectedFixVersion,
+      ...checkPackageSatisfiedInLockfile(index, pkg.component, expectedFixVersion),
     };
   });
 }
@@ -554,16 +479,20 @@ export async function verifyRemediationWorkspace(
   }
 
   let lockfileChecks: LockfilePackageVerification[] = [];
-  let lockfilePassed = true;
-  const lockfilePath = join(input.workspacePath, "package-lock.json");
-  if (verifyLockfile && existsSync(lockfilePath)) {
-    const lockText = await Bun.file(lockfilePath).text();
+  let lockfileStatus: RemediationVerificationResult["lockfileStatus"] = "skipped";
+  if (verifyLockfile) {
+    const lockfile = Bun.file(join(input.workspacePath, "package-lock.json"));
+    const lockText = await lockfile.exists() ? await lockfile.text() : null;
     lockfileChecks = verifyLockfileContent(lockText, input.plan);
-    const failedLocks = lockfileChecks.filter((c) => !c.satisfied);
-    if (failedLocks.length > 0) {
-      lockfilePassed = false;
-      for (const fl of failedLocks) {
-        failures.push(`Lockfile check failed for ${fl.component}: ${fl.note}`);
+    lockfileStatus = "passed";
+    if (lockfileChecks.length === 0) {
+      lockfileStatus = "unverifiable";
+      failures.push("Lockfile check unverifiable: the plan contains no target packages.");
+    }
+    for (const check of lockfileChecks) {
+      if (!check.satisfied) {
+        if (lockfileStatus !== "failed") lockfileStatus = check.status;
+        failures.push(`Lockfile check ${check.status} for ${check.component}: ${check.note}`);
       }
     }
   }
@@ -739,7 +668,8 @@ export async function verifyRemediationWorkspace(
     hasGitChanges: gitChanges.hasChanges,
     changedFiles: gitChanges.changedFiles,
     lockfileChecks,
-    lockfilePassed,
+    lockfileStatus,
+    lockfilePassed: lockfileStatus === "passed",
     commands: commandResults,
     downstreamChecks,
     downstreamEffective,

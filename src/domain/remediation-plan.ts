@@ -7,6 +7,7 @@ import {
   maxSemverVersion,
   resolvePackageOwnership,
   type LockfileStrategy,
+  type LockfileVersionIndex,
   type OwnershipRules,
   type UpgradeKind,
 } from "../services/npm/lockfile.ts";
@@ -459,13 +460,13 @@ export async function planRemediations(
 
   // Stage 3: Pre-check target branch lockfiles when targetBranch !== reportedBranch,
   // then materialize deterministic RemediationPlan[] for still-vulnerable packages.
-  const targetLockfileIndexCache = new Map<string, Map<string, string[]> | null>();
+  const targetLockfileIndexCache = new Map<string, LockfileVersionIndex | null>();
 
   async function fetchTargetLockfileIndex(
     repo: string,
     branch: string,
     filePath: string,
-  ): Promise<Map<string, string[]> | null> {
+  ): Promise<LockfileVersionIndex | null> {
     if (!github) return null;
     const cacheKey = `${repo}@${branch}:${filePath}`;
     if (targetLockfileIndexCache.has(cacheKey)) {

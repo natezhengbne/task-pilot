@@ -266,12 +266,14 @@ describe("domain/remediation", () => {
         passed: true,
         hasGitChanges: true,
         changedFiles: ["package.json", "package-lock.json"],
+        lockfileStatus: "passed",
         lockfilePassed: true,
         lockfileChecks: [
           {
             component: "shell-quote",
             expectedFixVersion: "1.11.0",
             resolvedVersions: ["1.11.0"],
+            status: "passed",
             satisfied: true,
             note: "All resolved versions (1.11.0) satisfy >= 1.11.0.",
           },
@@ -332,6 +334,43 @@ describe("domain/remediation", () => {
     const badChecks = verifyLockfileContent(vulnLock, samplePlan);
     expect(badChecks[0]?.satisfied).toBe(false);
     expect(badChecks[0]?.note).toContain("1.8.4 < 1.11.0");
+  });
+
+  test("only a supported lockfile can prove a package was removed", () => {
+    const legacy = { lockfileVersion: 1, dependencies: { "shell-quote": { version: "1.8.4" } } };
+    for (const text of [JSON.stringify(legacy), "{", '{"lockfileVersion":3,"packages":{}}']) {
+      expect(verifyLockfileContent(text, samplePlan)[0]).toMatchObject({
+        status: "unverifiable", satisfied: false,
+      });
+    }
+    const removed = JSON.stringify({ lockfileVersion: 2, packages: { "": {} } });
+    expect(verifyLockfileContent(removed, samplePlan)[0]).toMatchObject({
+      status: "passed", satisfied: true, resolvedVersions: [],
+    });
+  });
+
+  test("distinguishes known vulnerable copies from versions that cannot be compared", () => {
+    const check = (installed: string | null, fixVersion: string | null) => {
+      const lock = JSON.stringify({
+        lockfileVersion: 3,
+        packages: {
+          "": {},
+          "node_modules/shell-quote": { version: "1.11.0" },
+          "node_modules/parent/node_modules/shell-quote": installed ? { version: installed } : {},
+        },
+      });
+      return verifyLockfileContent(lock, {
+        ...samplePlan, packages: [{ ...samplePlan.packages[0]!, fixVersion }],
+      })[0];
+    };
+    expect(check("1.11.0-rc.1", "1.11.0")).toMatchObject({ status: "failed", satisfied: false });
+    expect(check("1.11.0+build.2", "1.11.0")).toMatchObject({ status: "passed", satisfied: true });
+    for (const installed of [null, "unknown"]) {
+      expect(check(installed, "1.11.0")).toMatchObject({ status: "unverifiable", satisfied: false });
+    }
+    for (const minimum of [null, "^1.11.0"]) {
+      expect(check("1.11.0", minimum)).toMatchObject({ status: "unverifiable", satisfied: false });
+    }
   });
 
   test("parses credit usage from Copilot output or falls back to default", () => {

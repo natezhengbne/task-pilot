@@ -326,6 +326,33 @@ describe("http/remediation", () => {
     }
   });
 
+  test("POST /api/remediation/verify does not recommend a PR when the lockfile was deleted", async () => {
+    const workspacePath = await mkdtemp(join(tmpdir(), "task-pilot-missing-lock-"));
+    try {
+      const app = createApp({
+        exec: async (cmd) => ({
+          exitCode: 0, stdout: cmd[1] === "status" ? " D package-lock.json\n" : "", stderr: "", timedOut: false,
+        }),
+        enableLogging: false,
+      });
+      const res = await app.request("/api/remediation/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workspacePath, plan: { ...samplePlan, ownership: "consumer-repo" }, persist: false,
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        hasGitChanges: true, passed: false, nextAction: "retry_patch",
+        lockfilePassed: false, lockfileStatus: "unverifiable",
+        failureSummary: expect.stringContaining("Missing package-lock.json"),
+      });
+    } finally {
+      await rm(workspacePath, { recursive: true, force: true });
+    }
+  });
+
   test("POST /api/remediation/verify signals fallback_to_consumers when owned-library has no changes or only overrides target", async () => {
     const tempDir = await mkdtemp(join(tmpdir(), "task-pilot-verify-fallback-"));
     try {

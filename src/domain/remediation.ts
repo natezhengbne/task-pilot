@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { RemediationPlan } from "./remediation-plan.ts";
+import type { LockfileCheckStatus, LockfileVersionSatisfaction } from "../services/npm/lockfile.ts";
 
 export const DEFAULT_REMEDIATION_SKILL_PATH = resolve(
   import.meta.dir,
@@ -48,12 +49,9 @@ export interface RemediationCommandResult {
   stderrTail: string;
 }
 
-export interface LockfilePackageVerification {
+export interface LockfilePackageVerification extends LockfileVersionSatisfaction {
   component: string;
   expectedFixVersion: string | null;
-  resolvedVersions: string[];
-  satisfied: boolean;
-  note: string;
 }
 
 export interface DownstreamVerificationResult {
@@ -120,6 +118,7 @@ export interface RemediationVerificationResult {
   hasGitChanges: boolean;
   changedFiles: string[];
   lockfileChecks: LockfilePackageVerification[];
+  lockfileStatus: LockfileCheckStatus | "skipped";
   lockfilePassed: boolean;
   commands: RemediationCommandResult[];
   downstreamChecks: DownstreamVerificationResult[];
@@ -686,7 +685,8 @@ export function buildDraftPrBody(input: DraftPrBodyInput): string {
     lines.push("## Verification & Test Results");
     lines.push("");
     lines.push(`- **Overall Status**: ${verification.passed ? "PASSED" : "FAILED"}`);
-    lines.push(`- **Lockfile Verification**: ${verification.lockfilePassed ? "PASSED" : "FAILED"}`);
+    const lockfileStatus = verification.lockfileStatus ?? (verification.lockfilePassed ? "passed" : "failed");
+    lines.push(`- **Lockfile Verification**: ${lockfileStatus.toUpperCase()}`);
     if (verification.downstreamUpdateRequired) {
       lines.push(
         `- **Follow-up**: \`DOWNSTREAM_UPDATE_REQUIRED\` (after merging & publishing this library, update affected consumer repo(s) and verify the original vulnerable version is absent).`,
@@ -710,9 +710,9 @@ export function buildDraftPrBody(input: DraftPrBodyInput): string {
         const resolved =
           lc.resolvedVersions.length > 0
             ? lc.resolvedVersions.map((v) => `\`${v}\``).join(", ")
-            : "_not found_";
+            : lc.status === "unverifiable" ? "_unknown_" : "_not found_";
         lines.push(
-          `| \`${lc.component}\` | \`>= ${lc.expectedFixVersion ?? "any"}\` | ${resolved} | ${lc.satisfied ? "PASS" : "FAIL"} |`,
+          `| \`${lc.component}\` | \`>= ${lc.expectedFixVersion ?? "any"}\` | ${resolved} | ${lc.status === "unverifiable" ? "UNVERIFIABLE" : lc.satisfied ? "PASS" : "FAIL"} |`,
         );
       }
     }

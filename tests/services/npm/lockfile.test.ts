@@ -105,5 +105,7 @@ describe("services/npm/lockfile", () => {
     expect(classifySemverUpgrade("1.8.4", "2.0.0")).toBe("major");
     expect(classifySemverUpgrade("5.2.5", "5.2.7")).toBe("patch");
     expect(maxSemverVersion("1.16.1", "1.16.2")).toBe("1.16.2");
+    expect(maxSemverVersion("1.16.2-rc.1", "1.16.2")).toBe("1.16.2");
+    expect(maxSemverVersion("1.16.2", "needs-review")).toBe("needs-review");
   });
 });

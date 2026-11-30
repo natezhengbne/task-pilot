@@ -1,85 +1,31 @@
 # TaskPilot
 
-A TypeScript (Bun + Hono) **capability API server** designed to be orchestrated by **Dagu** (lightweight single-binary YAML DAG runner), **n8n** (local v2 / Docker v3), or **Windmill** (OpenFlow YAML + Bun workers).
+TaskPilot picks up where a vulnerability scanner leaves off. Given a report about an npm dependency, it answers two questions: **Which repository should fix it, and how do we know the fix worked?**
 
-* **Dagu / n8n / Windmill** owns the **Workflow** (triggers, branching, per-repo fan-out, approvals, run history).
-* **TaskPilot** runs natively on Windows (direct access to local `gh`, Copilot CLI, Git, and npm) and exposes **source-agnostic domain HTTP APIs**.
+## From finding to pull request
 
-## Architecture
+1. **Find where the fix belongs.** Several apps may inherit the same vulnerable dependency from one internal library. TaskPilot uses the Wiz report, dependency paths in `package-lock.json`, and package ownership rules to plan one fix in that library rather than a separate patch for each app.
+2. **Patch and verify.** TaskPilot prepares a workspace for the target repository, calls Copilot CLI to update the dependency, then checks the lockfile and runs project checks. If verification fails, it can retry within the configured attempt and credit limits.
+3. **Leave the merge to maintainers.** The workflow can stop after planning or verification. The full workflow opens a draft pull request for a verified patch so a maintainer can review it.
 
-```text
-src/
-├── server.ts                          # Bun.serve entrypoint (default http://127.0.0.1:3456)
-├── domain/
-│   ├── vulnerability.ts               # Vendor-neutral Finding & ingest policy
-│   ├── remediation-plan.ts            # Lockfile-backed target attribution & repo plan grouping
-│   └── remediation.ts                 # Branch naming, Copilot prompt builder & Draft PR Markdown report
-├── services/
-│   ├── vulnerability-sources.ts       # Source adapter registry (wiz-graphql, future dependabot/snyk...)
-│   ├── wiz/                           # Wiz GraphQL adapter -> VulnerabilityFinding[]
-│   ├── github/                        # Read-only GitHub client reusing local `gh api`
-│   ├── npm/                           # npm v2/v3 package-lock.json dependency chain analyzer
-│   └── remediation/                   # Phase 2 & 3: git workspace, Copilot CLI, verify & Draft PR
-├── http/
-│   ├── app.ts                         # Hono app, optional Bearer auth, /health, error handler
-│   └── routes/
-│       ├── github.ts                  # GET /api/github/status
-│       ├── vulnerabilities.ts         # Phase 1: POST /ingest, POST /plan, GET /sources
-│       ├── preflight.ts               # Generic runtime preflight: GET/POST /api/preflight
-│       └── remediation.ts             # Phase 2 & 3: /workspace/prepare, /patch, /verify, /pr
-└── shared/                            # Subprocess runner, .runs/ artifact store
-```
+By default, verification requires an npm v2/v3 `package-lock.json`. A package passes if it is absent from that lockfile or every installed copy meets the minimum fixed version (a prerelease is below the corresponding stable release). A missing or unsupported lockfile, or a version that cannot be compared for a package still present, is reported as `unverifiable` and does not qualify the patch for an automatic PR.
 
-## Quick Start
+## Why separate orchestration from execution?
 
-```powershell
-# Install dependencies (Bun + TypeScript 7 + Hono)
-bun install
+The workflow decides **when** each step runs; TaskPilot handles **how** it runs. The [Dagu](./workflows/dagu/wiz-remediation.yaml), [n8n](./workflows/n8n/wiz-remediation.workflow.json), and [Windmill](./workflows/windmill/f/taskpilot/wiz_remediation.flow/flow.yaml) workflows call the same HTTP API rather than each implementing dependency analysis, patching, and verification.
 
-# Run unit & HTTP tests + typecheck
-bun test
-bun run typecheck
+TaskPilot runs natively as a Bun + Hono service so it can use the host's `gh`, Copilot CLI, Git, and npm. It stores reports, plans, and verification results under `.runs/`, keyed by `runId`. Later steps can refer to the run and target repository instead of passing the whole report around.
 
-# Option A: Native Windows (Bun + n8n via npx)
-# Terminal 1: Start TaskPilot HTTP API on http://127.0.0.1:3456
-bun run dev
+## Shared workspaces: one active run per repository
 
-# Terminal 2: Start n8n locally (latest; workflow uses only v3-compatible HTTP/Form nodes)
-.\scripts\start-n8n.ps1
+TaskPilot reuses one checkout per target repository so later runs can reuse `node_modules`. **Wait until the current run finishes before preparing the same repository again**, even if the runs target different branches. Prepare resets the checkout and removes untracked files: a second run can erase the first run's uncommitted patch or leave it verifying the wrong branch.
 
-# Option B (Recommended if npm install is slow on Windows): Windows Bun + WSL Docker n8n
-# Terminal 1: Start TaskPilot HTTP API
-bun run dev
+The [Dagu workflow](./workflows/dagu/wiz-remediation.yaml) processes one repository at a time (`max_concurrent: 1`). With no queue override, [Dagu's default local queue](https://docs.dagu.sh/writing-workflows/queues#behavior-without-a-queue) also runs only one instance of that DAG at a time. This is not a TaskPilot lock: if another orchestrator or a direct API call uses the same workspace, serialize those runs too.
 
-# Terminal 2 (in WSL): Start n8n in Docker via Docker Compose (defaults to http://localhost:3456)
-./scripts/start-n8n-docker.sh   # or: docker compose -f scripts/docker-compose.n8n.yml up -d
+Treat TaskPilot's generated PR branches as automation-owned. Publishing uses `git push --force`, so a later run can overwrite commits added to the same remote branch, even when the runs are sequential. Keep manual follow-up commits on a separate branch.
 
-# Option C: Windows Bun + Docker Windmill
-# Terminal 1: Start TaskPilot HTTP API bound to all interfaces (reachable via host.docker.internal:3456)
-bun run dev:wsl
+## Run locally
 
-# Terminal 2: Start Windmill (Postgres + Server + Worker) via Docker Compose
-.\scripts\start-windmill-docker.ps1   # or in WSL: ./scripts/start-windmill-docker.sh
-# or: docker compose -f scripts/docker-compose.windmill.yml up -d
+On the machine where the CLI tools are configured, run `bun install`, then `bun run dev`. The API listens at `http://127.0.0.1:3456` by default. Use `/uploads` to upload a report and `/runs` to track progress and results.
 
-# Option D (Lightweight): Windows Bun + Docker Dagu (zero DB, Git-native YAML)
-# Terminal 1: Start TaskPilot HTTP API
-bun run dev:wsl
-
-# Terminal 2: Start Dagu via Docker Compose (mounts workflows/dagu directly)
-.\scripts\start-dagu-docker.ps1       # or in WSL: ./scripts/start-dagu-docker.sh
-# or: docker compose -f scripts/docker-compose.dagu.yml up -d
-```
-
-* **Dagu**: Open `http://localhost:5678` and run `wiz-remediation` (`workflows/dagu/wiz-remediation.yaml`, mounted directly — no sync/import needed). Steps pass only `runId` and `targetRepo`; TaskPilot persists artifacts under `.runs/<runId>/` and handles the inner per-repo patch/verify retry & fallback loop via `POST /api/remediation/run-repo`.
-* **n8n**: Import `workflows/n8n/wiz-remediation.workflow.json` into n8n (`http://localhost:5678`). It is a single-file, vertically layered 3-phase workflow (Row 1: Phase 1 upload/ingest/plan, Row 2: Phase 2 per-repo workspace + Copilot patch/verify retry loop, Row 3: Phase 3 Draft PR / report & final summary).
-* **Windmill**: Open `http://localhost:8000` (default login: `admin@windmill.dev` / `changeme`), then run `./workflows/windmill/sync.sh` (or `bun run windmill:sync`) to one-click sync `workflows/windmill/f/taskpilot/wiz_remediation.flow/flow.yaml` via Windmill REST API — or import the YAML in the Flow editor / run `cd workflows/windmill && wmill sync push`.
-
-### Optional Security (Recommended when calling from Docker n8n v3)
-
-```powershell
-$env:TASKPILOT_API_TOKEN = "your-local-secret"
-bun run dev
-```
-
-When set, all `/api/*` endpoints require `Authorization: Bearer <token>`.
+Start the orchestrator separately using the [Compose configurations](./scripts). For Dagu, only Dagu runs in Docker. If it runs on another machine, bind TaskPilot to a reachable private address with `TASKPILOT_HOST`, set `TASKPILOT_API_URL` on Dagu, and configure the same `TASKPILOT_API_TOKEN` on both.
