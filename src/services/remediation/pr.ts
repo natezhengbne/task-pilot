@@ -153,10 +153,14 @@ export async function createRemediationDraftPr(
       }
 
       const commitMsg = input.commitMessage?.trim() || title;
-      const commitRes = await exec(["git", "commit", "-m", commitMsg], {
-        cwd: input.workspacePath,
-        timeoutMs: 30_000,
-      });
+      const commitRes = await exec(
+        [
+          "git", "-c", "trailer.Co-authored-by.ifExists=addIfDifferent",
+          "commit", "-m", commitMsg,
+          "--trailer", "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>",
+        ],
+        { cwd: input.workspacePath, timeoutMs: 30_000 },
+      );
       if (commitRes.exitCode !== 0 || commitRes.timedOut) {
         throw new Error(
           `git commit failed: ${(commitRes.stderr || commitRes.stdout).trim()}`,

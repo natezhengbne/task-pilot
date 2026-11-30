@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { RemediationPlan } from "../../src/domain/remediation-plan.ts";
 import { createApp } from "../../src/http/app.ts";
 import type { CommandRunner } from "../../src/services/remediation/workspace.ts";
+import { runCommand } from "../../src/shared/exec.ts";
 
 const samplePlan: RemediationPlan = {
   dedupKey: "remediate:acme-org/shared-utils:shell-quote@1.8.4",
@@ -964,6 +965,46 @@ describe("http/remediation", () => {
       expect(body.failureSummary).not.toContain("No git file changes");
     } finally {
       await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  const copilotTrailer = "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>";
+  const otherTrailer = "Co-authored-by: Contributor <contributor@example.test>";
+  const customMessage = "Update dependencies\n\nKeep this explanation.";
+  test.each([
+    { name: "default message", commitMessage: undefined, expected: `Fix dependency\n\n${copilotTrailer}` },
+    { name: "custom message", commitMessage: `${customMessage}\n\n${otherTrailer}`, expected: `${customMessage}\n\n${otherTrailer}\n${copilotTrailer}` },
+    { name: "existing Copilot credit", commitMessage: `${customMessage}\n\n${copilotTrailer}\n${otherTrailer}`, expected: `${customMessage}\n\n${copilotTrailer}\n${otherTrailer}` },
+  ])("POST /api/remediation/pr credits Copilot once: $name", async ({ commitMessage, expected }) => {
+    const workspacePath = await mkdtemp(join(tmpdir(), "task-pilot-pr-credit-"));
+    const runId = `test-pr-credit-${crypto.randomUUID()}`;
+    try {
+      const git = (...args: string[]) => runCommand([
+        "git", "-c", "user.name=Test", "-c", "user.email=test@example.test",
+        "-c", "commit.gpgSign=false", ...args,
+      ], { cwd: workspacePath });
+      expect((await git("init", "--template=")).exitCode).toBe(0);
+      await Bun.write(join(workspacePath, "patch.txt"), "verified change\n");
+      const exec: CommandRunner = async ([bin, ...args]) => {
+        if (bin === "git" && args[0] !== "push") return git(...args);
+        return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+      };
+      const app = createApp({ exec, enableLogging: false });
+      const res = await app.request("/api/remediation/pr", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId, workspacePath, plan: samplePlan, remediationBranch: "fix/credit",
+          title: "Fix dependency", commitMessage, persist: false,
+        }),
+      });
+      expect(res.status).toBe(200);
+      const message = await git("log", "-1", "--format=%B");
+      expect(message.exitCode).toBe(0);
+      expect(message.stdout.trimEnd()).toBe(expected);
+    } finally {
+      await rm(workspacePath, { recursive: true, force: true });
+      await rm(join(process.cwd(), ".runs", runId), { recursive: true, force: true });
     }
   });
 
