@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { RunsStore } from "../../src/db/runs-store.ts";
 import type { RemediationPlan } from "../../src/domain/remediation-plan.ts";
+import type { RemediationVerificationResult } from "../../src/domain/remediation.ts";
 import { createApp } from "../../src/http/app.ts";
+import { formatVerifyEventMessage } from "../../src/http/routes/remediation.ts";
 
 const samplePlan: RemediationPlan = {
   dedupKey: "remediate:acme-org/shared-utils:shell-quote@1.8.4",
@@ -363,7 +365,7 @@ describe("http/dashboard", () => {
       expect(listHtml).toContain("badge-completed");
       expect(listHtml).toContain("No PR needed");
 
-      // Detail page includes PR follow-up banner, topbar PR pill, and subdivided repo states
+      // Detail page includes PR follow-up banner, topbar PR pill, subdivided repo states, and decision banner
       const detailRes = await app.request("/runs/run-with-pr");
       expect(detailRes.status).toBe(200);
       const detailHtml = await detailRes.text();
@@ -371,8 +373,58 @@ describe("http/dashboard", () => {
       expect(detailHtml).toContain('id="run-pr-pill"');
       expect(detailHtml).toContain("Automation completed — manual PR review required");
       expect(detailHtml).toContain("No Changes");
+      expect(detailHtml).toContain("repo-decision");
+      expect(detailHtml).toContain("Decision · Fallback");
     } finally {
       runsStore.close();
     }
+  });
+
+  test("formatVerifyEventMessage includes copilotStatus and decision reason for passed and fallback verify outcomes", () => {
+    const baseResult: RemediationVerificationResult = {
+      passed: false,
+      hasGitChanges: false,
+      changedFiles: [],
+      lockfileChecks: [],
+      lockfileStatus: "failed",
+      lockfilePassed: false,
+      commands: [],
+      downstreamChecks: [],
+      nextAction: "fallback_to_consumers",
+      failureSummary: null,
+    };
+
+    const fallbackMsg = formatVerifyEventMessage({
+      ...baseResult,
+      copilotStatus: "NO_UPSTREAM_FIX_AVAILABLE",
+      fallbackReason: "Direct parent has no upgrade supporting tar >= 8.0.2.",
+      fallbackPlans: [{ ...samplePlan, targetRepo: "acme-org/web-app" }],
+    });
+    expect(fallbackMsg).toBe(
+      "Fallback to consumer(s) (acme-org/web-app) [NO_UPSTREAM_FIX_AVAILABLE]: Direct parent has no upgrade supporting tar >= 8.0.2.",
+    );
+
+    const passedMsg = formatVerifyEventMessage({
+      ...baseResult,
+      passed: true,
+      hasGitChanges: true,
+      changedFiles: ["package.json", "package-lock.json", "CHANGELOG.md"],
+      commands: [
+        { command: "npm run build", cwd: "/tmp", exitCode: 0, passed: true, timedOut: false, durationMs: 100, stdoutTail: "", stderrTail: "" },
+      ],
+      copilotStatus: "OVERRIDES_APPLIED",
+      copilotReason: "Scoped override installs tar@8.0.4.",
+      nextAction: "create_pr",
+    });
+    expect(passedMsg).toBe(
+      "Verification passed [OVERRIDES_APPLIED] (3 file(s) changed, 1 command(s)) — Scoped override installs tar@8.0.4.",
+    );
+
+    const failedMsg = formatVerifyEventMessage({
+      ...baseResult,
+      nextAction: "retry_patch",
+      failureSummary: "Lockfile check failed for tar",
+    });
+    expect(failedMsg).toBe("Verification failed: Lockfile check failed for tar");
   });
 });

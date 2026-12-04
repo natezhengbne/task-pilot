@@ -435,6 +435,10 @@ export async function verifyRemediationWorkspace(
       : null);
   const copilotStatus: RemediationOutcomeStatus | null =
     structuredOutput?.status ?? null;
+  const copilotReason: string | null =
+    typeof structuredOutput?.reason === "string" && structuredOutput.reason.trim()
+      ? structuredOutput.reason.trim()
+      : null;
 
   const gitChanges = await getWorkspaceGitChanges(input.workspacePath, exec);
   const failures: string[] = [];
@@ -675,6 +679,7 @@ export async function verifyRemediationWorkspace(
     downstreamEffective,
     downstreamUpdateRequired,
     copilotStatus,
+    copilotReason,
     fallbackToConsumers,
     fallbackReason,
     fallbackPlans,

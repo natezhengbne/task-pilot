@@ -125,6 +125,7 @@ export interface RemediationVerificationResult {
   downstreamEffective?: boolean;
   downstreamUpdateRequired?: boolean;
   copilotStatus?: RemediationOutcomeStatus | null;
+  copilotReason?: string | null;
   fallbackToConsumers?: boolean;
   fallbackReason?: string | null;
   fallbackPlans?: RemediationPlan[];

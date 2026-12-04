@@ -619,6 +619,34 @@ tbody tr:hover { background: rgba(255, 255, 255, 0.02); }
   font-family: var(--mono);
   font-size: 12px;
 }
+.repo-decision {
+  border: 1px solid rgba(79, 143, 247, 0.35);
+  background: rgba(79, 143, 247, 0.08);
+  border-radius: 7px;
+  padding: 9px 12px;
+  color: var(--text);
+  font-size: 12.5px;
+  margin: 12px 0;
+}
+.repo-decision-fallback {
+  border-color: rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.08);
+}
+.repo-decision-title {
+  font-weight: 600;
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--blue);
+  margin-bottom: 4px;
+}
+.repo-decision-fallback .repo-decision-title {
+  color: var(--amber, #fbbf24);
+}
+.repo-decision-body {
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
 .timeline-head {
   display: flex;
   align-items: center;
@@ -661,6 +689,7 @@ tbody tr:hover { background: rgba(255, 255, 255, 0.02); }
   border-bottom: 1px solid var(--border);
   font-size: 12.5px;
   align-items: baseline;
+  overflow-wrap: anywhere;
 }
 .event-row:last-child { border-bottom: none; }
 .event-time { color: var(--muted); font-family: var(--mono); font-size: 11.5px; }
@@ -677,6 +706,7 @@ tbody tr:hover { background: rgba(255, 255, 255, 0.02); }
 .event-succeeded .event-stage { color: var(--green); background: var(--green-soft); }
 .event-failed .event-stage { color: var(--red); background: var(--red-soft); }
 .event-started .event-stage { color: var(--blue); background: var(--blue-soft); }
+.event-info .event-stage { color: var(--amber, #fbbf24); background: rgba(251, 191, 36, 0.14); }
 .event-dur { color: var(--muted); font-family: var(--mono); font-size: 11.5px; }
 .empty {
   padding: 32px 20px;
@@ -1712,6 +1742,30 @@ function renderRunDetailPage(runId: string): string {
           '</details>'
         : "";
 
+      let decisionEvent = null;
+      const repoVerifyEvents = (events || []).filter(
+        (ev) => ev.targetRepo === repo.targetRepo && ev.stage === "verify",
+      );
+      for (let i = repoVerifyEvents.length - 1; i >= 0; i--) {
+        const ev = repoVerifyEvents[i];
+        if (ev.status === "info") {
+          decisionEvent = ev;
+          break;
+        }
+        if (ev.status === "succeeded" && /\[[A-Z0-9_]+\]/.test(String(ev.message || ""))) {
+          decisionEvent = ev;
+          break;
+        }
+      }
+      const decisionHtml = decisionEvent
+        ? '<div class="repo-decision' + (decisionEvent.status === "info" ? " repo-decision-fallback" : "") + '">' +
+            '<div class="repo-decision-title">' +
+              (decisionEvent.status === "info" ? "Decision · Fallback" : "Decision") +
+            '</div>' +
+            '<div class="repo-decision-body">' + linkifyMessage(decisionEvent.message) + '</div>' +
+          '</div>'
+        : "";
+
       const pkgs = repo.packages || [];
       let pkgsHtml = "";
       if (pkgs.length > 0) {
@@ -1777,6 +1831,7 @@ function renderRunDetailPage(runId: string): string {
         '</div>' +
         '<div class="detail-meta-row">' + metaPills.join("") + '</div>' +
         errorHtml +
+        decisionHtml +
         pkgsHtml +
         '<div style="margin-top:14px">' +
           '<div class="section-title">Remediation Pipeline</div>' +

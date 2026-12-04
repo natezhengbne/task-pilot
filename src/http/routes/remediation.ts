@@ -44,6 +44,30 @@ import {
   saveRunArtifact,
 } from "../../shared/runs.ts";
 
+export function formatVerifyEventMessage(
+  result: RemediationVerificationResult,
+  isFallback = result.nextAction === "fallback_to_consumers",
+): string {
+  if (result.passed) {
+    const statusTag = result.copilotStatus ? ` [${result.copilotStatus}]` : "";
+    const reasonText = result.copilotReason?.trim();
+    return `Verification passed${statusTag} (${result.changedFiles.length} file(s) changed, ${result.commands.length} command(s))${reasonText ? ` — ${reasonText}` : ""}`;
+  }
+  if (isFallback) {
+    const fallbackTargets = (result.fallbackPlans ?? [])
+      .map((p) => p.targetRepo)
+      .join(", ");
+    const targetText = fallbackTargets ? ` (${fallbackTargets})` : "";
+    const statusTag = result.copilotStatus ? ` [${result.copilotStatus}]` : "";
+    const reasonText =
+      result.fallbackReason?.trim() ||
+      result.copilotReason?.trim() ||
+      "upstream change not required/available";
+    return `Fallback to consumer(s)${targetText}${statusTag}: ${reasonText}`;
+  }
+  return `Verification failed: ${result.failureSummary ?? "checks did not pass"}`;
+}
+
 export interface RemediationRouteDeps {
   exec?: CommandRunner;
   runsStore?: RunsStore;
@@ -645,9 +669,6 @@ export function createRemediationRoute(
       abortScope.throwIfCancelled();
       const durationMs = Math.round(performance.now() - startMs);
       const isFallback = result.nextAction === "fallback_to_consumers";
-      const fallbackTargets = (result.fallbackPlans ?? [])
-        .map((p) => p.targetRepo)
-        .join(", ");
 
       runsStore?.updateRepo(runId, plan.targetRepo, {
         plan,
@@ -665,11 +686,7 @@ export function createRemediationRoute(
         stage: "verify",
         status: result.passed ? "succeeded" : isFallback ? "info" : "failed",
         durationMs,
-        message: result.passed
-          ? `Verification passed (${result.changedFiles.length} file(s) changed, ${result.commands.length} command(s))`
-          : isFallback
-            ? `Fallback to consumer(s)${fallbackTargets ? ` (${fallbackTargets})` : ""}${result.copilotStatus ? ` [${result.copilotStatus}]` : ""}: ${result.fallbackReason ?? "upstream change not required/available"}`
-            : `Verification failed: ${result.failureSummary ?? "checks did not pass"}`,
+        message: formatVerifyEventMessage(result, isFallback),
       });
       return c.json({
         ok: true,
@@ -1196,11 +1213,7 @@ export function createRemediationRoute(
           stage: "verify",
           status: verify.passed ? "succeeded" : isFallback ? "info" : "failed",
           durationMs: verifyDurationMs,
-          message: verify.passed
-            ? `Verification passed (${verify.changedFiles.length} file(s) changed, ${verify.commands.length} command(s))`
-            : isFallback
-              ? `Fallback to consumer(s) (${fallbackPlans.map((p) => p.targetRepo).join(", ")})`
-              : `Verification failed: ${verify.failureSummary ?? "checks did not pass"}`,
+          message: formatVerifyEventMessage(verify, isFallback),
         });
 
         if (verify.passed) {
