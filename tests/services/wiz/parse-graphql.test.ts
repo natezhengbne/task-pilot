@@ -79,6 +79,49 @@ describe("services/wiz/parse-graphql", () => {
     });
   });
 
+  test("reads nested artifactType.codeLibraryLanguage and subdirectory locationPath", () => {
+    const payload = {
+      data: {
+        vulnerabilityFindings: {
+          nodes: [
+            {
+              id: "finding-go-1",
+              portalUrl: "https://app.wiz.io/explorer/vulnerability-findings#~(entity~(~'finding-go-1))",
+              name: "CVE-2024-45338",
+              detailedName: "golang.org/x/net",
+              severity: "HIGH",
+              status: "OPEN",
+              version: "0.23.0",
+              fixedVersion: "0.33.0",
+              locationPath: "/services/mock-api/go.mod",
+              artifactType: {
+                group: "CODE_LIBRARY",
+                codeLibraryLanguage: "GO",
+              },
+              vulnerableAsset: {
+                name: "acme-org/demo-monorepo/main",
+                repositoryName: "acme-org/demo-monorepo",
+              },
+            },
+          ],
+        },
+      },
+    };
+
+    const result = parseWizGraphQL(payload);
+    expect(result.findings).toHaveLength(1);
+    const item = result.findings[0]!;
+    expect(item.detectedIn).toEqual({
+      repository: "acme-org/demo-monorepo",
+      branch: "main",
+      manifestPath: "/services/mock-api/go.mod",
+    });
+    expect(item.dependency.ecosystem).toBe("GO");
+    expect(item.portalUrl).toBe(
+      "https://app.wiz.io/explorer/vulnerability-findings#~(entity~(~'finding-go-1))",
+    );
+  });
+
   test("throws a clear error when nodes array is missing", () => {
     expect(() => parseWizGraphQL({ data: {} })).toThrow(
       "Could not locate `data.vulnerabilityFindings.nodes`",

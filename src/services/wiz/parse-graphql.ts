@@ -155,7 +155,10 @@ export function parseWizGraphQL(payload: unknown): SourceParseResult {
       dependency: {
         transitivity: normalizeTransitivity(node.transitivity),
         introducedBy,
-        ecosystem: node.codeLibraryLanguage?.trim().toUpperCase() || null,
+        ecosystem:
+          node.artifactType?.codeLibraryLanguage?.trim().toUpperCase() ||
+          node.codeLibraryLanguage?.trim().toUpperCase() ||
+          null,
       },
       risk: {
         cvssScore: typeof node.score === "number" ? node.score : null,
@@ -165,6 +168,7 @@ export function parseWizGraphQL(payload: unknown): SourceParseResult {
       firstDetectedAt: node.firstDetectedAt ?? null,
       lastDetectedAt: node.lastDetectedAt ?? null,
       description: node.description ?? null,
+      ...(node.portalUrl?.trim() ? { portalUrl: node.portalUrl.trim() } : {}),
     });
   }
 

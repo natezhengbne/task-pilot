@@ -8,7 +8,7 @@ import { createApp } from "../../src/http/app.ts";
 import type { CommandRunner } from "../../src/services/remediation/workspace.ts";
 import { isRunCancelledError, runCommand } from "../../src/shared/exec.ts";
 
-function makePlan(targetRepo = "komatsu-mts/ux-core"): RemediationPlan {
+function makePlan(targetRepo = "acme-org/shared-core"): RemediationPlan {
   return {
     dedupKey: `remediate:${targetRepo}:shell-quote@1.8.4`,
     targetRepo,
@@ -18,8 +18,8 @@ function makePlan(targetRepo = "komatsu-mts/ux-core"): RemediationPlan {
     packageCount: 1,
     cveCount: 1,
     findingCount: 1,
-    consumers: ["komatsu-mts/ux-embedded-operation-bar"],
-    rootComponents: ["@komatsu-mts/ux-core"],
+    consumers: ["acme-org/web-app-bar"],
+    rootComponents: ["@acme-org/shared-core"],
     packages: [
       {
         component: "shell-quote",
@@ -30,9 +30,9 @@ function makePlan(targetRepo = "komatsu-mts/ux-core"): RemediationPlan {
         upgradeKind: "minor",
         strategy: "upgrade_upstream",
         attributionSource: "lockfile",
-        paths: [["ux-embedded-operation-bar", "@komatsu-mts/ux-core", "shell-quote"]],
-        consumers: ["komatsu-mts/ux-embedded-operation-bar"],
-        rootComponents: ["@komatsu-mts/ux-core"],
+        paths: [["web-app-bar", "@acme-org/shared-core", "shell-quote"]],
+        consumers: ["acme-org/web-app-bar"],
+        rootComponents: ["@acme-org/shared-core"],
         cves: ["CVE-2026-102422"],
         cveDetails: [{ name: "CVE-2026-102422", severity: "CRITICAL" }],
         findingIds: ["f-1"],
@@ -49,7 +49,7 @@ describe("generic cancellation (POST /api/cancel/:runId + AbortSignal)", () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "task-pilot-cancel-"));
     writeFileSync(
       join(tmpDir, "package.json"),
-      JSON.stringify({ name: "@komatsu-mts/ux-core", scripts: { build: "echo ok" } }),
+      JSON.stringify({ name: "@acme-org/shared-core", scripts: { build: "echo ok" } }),
     );
     const runsStore = new RunsStore(":memory:");
     const plan = makePlan();
@@ -113,7 +113,7 @@ describe("generic cancellation (POST /api/cancel/:runId + AbortSignal)", () => {
             cacheHit: true,
             depsInstalled: false,
             installDurationMs: 0,
-            packageName: "@komatsu-mts/ux-core",
+            packageName: "@acme-org/shared-core",
             detectedScripts: ["build"],
             recommendedVerifyCommands: ["npm run build"],
             plan,
@@ -255,7 +255,7 @@ describe("generic cancellation (POST /api/cancel/:runId + AbortSignal)", () => {
             cacheHit: true,
             depsInstalled: false,
             installDurationMs: 0,
-            packageName: "@komatsu-mts/ux-core",
+            packageName: "@acme-org/shared-core",
             detectedScripts: [],
             recommendedVerifyCommands: [],
             plan,

@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import type { RunsStore, RunStatus } from "../../db/runs-store.ts";
+import { formatPlanTrackingKey } from "../../domain/manifest.ts";
 import type { RemediationPlan } from "../../domain/remediation-plan.ts";
 import type {
   RemediationVerificationResult,
@@ -197,7 +198,7 @@ export function createRemediationRoute(
       clearError: true,
     });
     runsStore?.recordEvent(runId, {
-      targetRepo: plan.targetRepo,
+      targetRepo: formatPlanTrackingKey(plan),
       stage: "prepare",
       status: "started",
       message: `Preparing workspace for ${plan.targetRepo}@${input.baseBranch ?? plan.branch ?? "main"}`,
@@ -218,7 +219,7 @@ export function createRemediationRoute(
         currentStage: "prepare",
       });
       runsStore?.recordEvent(runId, {
-        targetRepo: plan.targetRepo,
+        targetRepo: formatPlanTrackingKey(plan),
         stage: "prepare",
         status: "succeeded",
         durationMs: Math.round(performance.now() - startMs),
@@ -253,7 +254,7 @@ export function createRemediationRoute(
         currentStage: "prepare",
         autoFinalize: true,
         event: {
-          targetRepo: plan.targetRepo,
+          targetRepo: formatPlanTrackingKey(plan),
           stage: "prepare",
           status: "failed",
           durationMs: Math.round(performance.now() - startMs),
@@ -357,7 +358,7 @@ export function createRemediationRoute(
             clearError: true,
           });
           runsStore?.recordEvent(runId, {
-            targetRepo: plan.targetRepo,
+            targetRepo: formatPlanTrackingKey(plan),
             stage: "prepare",
             status: "started",
             message: `[${index + 1}/${total}] Preparing workspace for ${plan.targetRepo}`,
@@ -374,7 +375,7 @@ export function createRemediationRoute(
             currentStage: "prepare",
           });
           runsStore?.recordEvent(runId, {
-            targetRepo: prepared.targetRepo,
+            targetRepo: formatPlanTrackingKey(prepared.plan),
             stage: "prepare",
             status: "succeeded",
             durationMs,
@@ -395,7 +396,7 @@ export function createRemediationRoute(
             currentStage: "prepare",
           });
           runsStore?.recordEvent(runId, {
-            targetRepo: plan.targetRepo,
+            targetRepo: formatPlanTrackingKey(plan),
             stage: "prepare",
             status: "failed",
             durationMs,
@@ -520,7 +521,7 @@ export function createRemediationRoute(
       clearError: true,
     });
     runsStore?.recordEvent(runId, {
-      targetRepo: plan.targetRepo,
+      targetRepo: formatPlanTrackingKey(plan),
       stage: "patch",
       status: "started",
       attempt,
@@ -547,7 +548,7 @@ export function createRemediationRoute(
         currentStage: "patch",
         autoFinalize: isTerminalFailure,
         event: {
-          targetRepo: plan.targetRepo,
+          targetRepo: formatPlanTrackingKey(plan),
           stage: "patch",
           status: result.ok ? "succeeded" : "failed",
           attempt: result.attempt,
@@ -581,7 +582,7 @@ export function createRemediationRoute(
         currentStage: "patch",
         autoFinalize: true,
         event: {
-          targetRepo: plan.targetRepo,
+          targetRepo: formatPlanTrackingKey(plan),
           stage: "patch",
           status: "failed",
           attempt,
@@ -657,7 +658,7 @@ export function createRemediationRoute(
       currentStage: "verify",
     });
     runsStore?.recordEvent(runId, {
-      targetRepo: plan.targetRepo,
+      targetRepo: formatPlanTrackingKey(plan),
       stage: "verify",
       status: "started",
       message: `Verifying lockfile & tests for ${plan.targetRepo}`,
@@ -682,7 +683,7 @@ export function createRemediationRoute(
         autoFinalize: false,
       });
       runsStore?.recordEvent(runId, {
-        targetRepo: plan.targetRepo,
+        targetRepo: formatPlanTrackingKey(plan),
         stage: "verify",
         status: result.passed ? "succeeded" : isFallback ? "info" : "failed",
         durationMs,
@@ -716,7 +717,7 @@ export function createRemediationRoute(
         currentStage: "verify",
         autoFinalize: true,
         event: {
-          targetRepo: plan.targetRepo,
+          targetRepo: formatPlanTrackingKey(plan),
           stage: "verify",
           status: "failed",
           durationMs: Math.round(performance.now() - startMs),
@@ -821,7 +822,7 @@ export function createRemediationRoute(
       currentStage: "pr",
     });
     runsStore?.recordEvent(runId, {
-      targetRepo: plan.targetRepo,
+      targetRepo: formatPlanTrackingKey(plan),
       stage: "pr",
       status: "started",
       message: dryRun
@@ -845,7 +846,7 @@ export function createRemediationRoute(
         currentStage: "pr",
         autoFinalize: true,
         event: {
-          targetRepo: plan.targetRepo,
+          targetRepo: formatPlanTrackingKey(plan),
           stage: "pr",
           status: "succeeded",
           durationMs,
@@ -879,7 +880,7 @@ export function createRemediationRoute(
         currentStage: "pr",
         autoFinalize: true,
         event: {
-          targetRepo: plan.targetRepo,
+          targetRepo: formatPlanTrackingKey(plan),
           stage: "pr",
           status: "failed",
           durationMs: Math.round(performance.now() - startMs),
@@ -1035,7 +1036,7 @@ export function createRemediationRoute(
           clearError: true,
         });
         runsStore?.recordEvent(runId, {
-          targetRepo: ws.plan.targetRepo,
+          targetRepo: formatPlanTrackingKey(ws.plan),
           stage: "patch",
           status: "started",
           attempt,
@@ -1072,7 +1073,7 @@ export function createRemediationRoute(
           clearError: patch.ok,
           currentStage: "patch",
           event: {
-            targetRepo: ws.plan.targetRepo,
+            targetRepo: formatPlanTrackingKey(ws.plan),
             stage: "patch",
             status: patch.ok ? "succeeded" : "failed",
             attempt: patch.attempt,
@@ -1091,7 +1092,7 @@ export function createRemediationRoute(
           currentStage: "verify",
         });
         runsStore?.recordEvent(runId, {
-          targetRepo: ws.plan.targetRepo,
+          targetRepo: formatPlanTrackingKey(ws.plan),
           stage: "verify",
           status: "started",
           message: `Verifying lockfile & tests for ${ws.plan.targetRepo}`,
@@ -1139,7 +1140,7 @@ export function createRemediationRoute(
           abortScope.throwIfCancelled();
           verifyRescueUsed = true;
           runsStore?.recordEvent(runId, {
-            targetRepo: ws.plan.targetRepo,
+            targetRepo: formatPlanTrackingKey(ws.plan),
             stage: "verify",
             status: "info",
             attempt,
@@ -1171,7 +1172,7 @@ export function createRemediationRoute(
             currentStage: "verify",
           });
           runsStore?.recordEvent(runId, {
-            targetRepo: ws.plan.targetRepo,
+            targetRepo: formatPlanTrackingKey(ws.plan),
             stage: "verify",
             status: rescue.outcome === "RECOVERED" ? "succeeded" : "failed",
             attempt,
@@ -1209,7 +1210,7 @@ export function createRemediationRoute(
           autoFinalize: false,
         });
         runsStore?.recordEvent(runId, {
-          targetRepo: ws.plan.targetRepo,
+          targetRepo: formatPlanTrackingKey(ws.plan),
           stage: "verify",
           status: verify.passed ? "succeeded" : isFallback ? "info" : "failed",
           durationMs: verifyDurationMs,
@@ -1254,7 +1255,7 @@ export function createRemediationRoute(
             currentStage: "pr",
             autoFinalize: false,
             event: {
-              targetRepo: ws.plan.targetRepo,
+              targetRepo: formatPlanTrackingKey(ws.plan),
               stage: "pr",
               status: "succeeded",
               durationMs: Math.round(performance.now() - prStartMs),
@@ -1332,7 +1333,7 @@ export function createRemediationRoute(
           (isBlocked
             ? `Remediation blocked (${verify.copilotStatus || "stop_blocked"})`
             : "Verification failed; retry or credit limit reached");
-        runsStore?.markRepoFailed(runId, ws.targetRepo, {
+        runsStore?.markRepoFailed(runId, formatPlanTrackingKey(ws.plan), {
           reason,
           attempt: currentAttempt,
           creditsUsed: currentCredits,
@@ -1472,7 +1473,7 @@ export function createRemediationRoute(
           currentStage: stage,
         });
         runsStore.recordEvent(runId, {
-          targetRepo: plan.targetRepo,
+          targetRepo: formatPlanTrackingKey(plan),
           stage,
           status: result.outcome === "RECOVERED" ? "succeeded" : "info",
           durationMs: result.durationMs,

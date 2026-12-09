@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { resolvePlanManifest } from "../../domain/manifest.ts";
 import {
   buildConsumerFallbackPlans,
   type RemediationPlan,
@@ -17,12 +18,14 @@ import {
   type RemediationVerificationResult,
   type StructuredRemediationOutput,
 } from "../../domain/remediation.ts";
+import { checkPackageSatisfiedInGoMod, parseGoMod } from "../go/gomod.ts";
 import { checkPackageSatisfiedInLockfile, indexLockfilePackageVersions } from "../npm/lockfile.ts";
 import { runCommand } from "../../shared/exec.ts";
 import { loadDefaultOwnershipRules } from "../../shared/ownership-config.ts";
 import { ensureRunDir, saveRunArtifact } from "../../shared/runs.ts";
 import {
   getWorkspaceGitChanges,
+  inspectGoModule,
   inspectPackageScripts,
   type CommandRunner,
 } from "./workspace.ts";
@@ -81,6 +84,37 @@ export function verifyLockfileContent(
       component: pkg.component,
       expectedFixVersion,
       ...checkPackageSatisfiedInLockfile(index, pkg.component, expectedFixVersion),
+    };
+  });
+}
+
+/**
+ * Inspects a Go module's `go.mod` to confirm that every vulnerable module in the
+ * plan is either removed or resolved to `>= fixVersion`.
+ */
+export function verifyGoModContent(
+  goModText: string | null,
+  plan: RemediationPlan,
+): LockfilePackageVerification[] {
+  const doc = goModText === null ? null : parseGoMod(goModText);
+  return plan.packages.map((pkg) => {
+    const expectedFixVersion = pkg.fixVersion?.trim() || null;
+    if (!doc) {
+      return {
+        component: pkg.component,
+        expectedFixVersion,
+        resolvedVersions: [],
+        status: "unverifiable",
+        satisfied: false,
+        note: goModText === null
+          ? "Missing go.mod."
+          : "Invalid or unsupported go.mod; missing `module` directive.",
+      };
+    }
+    return {
+      component: pkg.component,
+      expectedFixVersion,
+      ...checkPackageSatisfiedInGoMod(doc, pkg.component, expectedFixVersion),
     };
   });
 }
@@ -447,22 +481,31 @@ export async function verifyRemediationWorkspace(
     failures.push("No git file changes were detected in the workspace after patch.");
   }
 
+  const manifest = resolvePlanManifest(input.plan);
+  const manifestWorkDir = manifest.manifestDir
+    ? join(input.workspacePath, manifest.manifestDir)
+    : input.workspacePath;
+  const packageJsonRelPath = manifest.manifestDir
+    ? `${manifest.manifestDir}/package.json`
+    : "package.json";
+
   const impactScope = inferImpactScope(input.plan);
   let downstreamEffective = true;
   let ownedLibraryIneffectiveReason: string | null = null;
-  const packageJsonPath = join(input.workspacePath, "package.json");
+  const packageJsonPath = join(manifestWorkDir, "package.json");
   if (
+    manifest.ecosystem === "npm" &&
     input.plan.ownership === "owned-library" &&
     impactScope === "PUBLISHED_RUNTIME" &&
     gitChanges.hasChanges
   ) {
-    if (!gitChanges.changedFiles.includes("package.json")) {
+    if (!gitChanges.changedFiles.includes(packageJsonRelPath)) {
       downstreamEffective = false;
       ownedLibraryIneffectiveReason =
         "Owned-library patch did not modify `package.json`; lockfile-only changes do not propagate to downstream consumers.";
       failures.push(ownedLibraryIneffectiveReason);
     } else if (existsSync(packageJsonPath)) {
-      const basePkgRes = await exec(["git", "show", "HEAD:package.json"], {
+      const basePkgRes = await exec(["git", "show", `HEAD:${packageJsonRelPath}`], {
         cwd: input.workspacePath,
         timeoutMs: 10_000,
       });
@@ -485,9 +528,24 @@ export async function verifyRemediationWorkspace(
   let lockfileChecks: LockfilePackageVerification[] = [];
   let lockfileStatus: RemediationVerificationResult["lockfileStatus"] = "skipped";
   if (verifyLockfile) {
-    const lockfile = Bun.file(join(input.workspacePath, "package-lock.json"));
-    const lockText = await lockfile.exists() ? await lockfile.text() : null;
-    lockfileChecks = verifyLockfileContent(lockText, input.plan);
+    if (manifest.ecosystem === "go") {
+      const goModFile = Bun.file(join(manifestWorkDir, "go.mod"));
+      const goModText = await goModFile.exists() ? await goModFile.text() : null;
+      lockfileChecks = verifyGoModContent(goModText, input.plan);
+    } else if (manifest.ecosystem === "npm") {
+      const lockfile = Bun.file(join(manifestWorkDir, "package-lock.json"));
+      const lockText = await lockfile.exists() ? await lockfile.text() : null;
+      lockfileChecks = verifyLockfileContent(lockText, input.plan);
+    } else {
+      lockfileChecks = input.plan.packages.map((pkg) => ({
+        component: pkg.component,
+        expectedFixVersion: pkg.fixVersion?.trim() || null,
+        resolvedVersions: [],
+        status: "unverifiable",
+        satisfied: false,
+        note: `Unsupported manifest "${manifest.filePath || "(unknown)"}"; automated verification supports package-lock.json and go.mod only.`,
+      }));
+    }
     lockfileStatus = "passed";
     if (lockfileChecks.length === 0) {
       lockfileStatus = "unverifiable";
@@ -512,15 +570,26 @@ export async function verifyRemediationWorkspace(
       `[verify] skipping repository commands for ${input.plan.targetRepo} (no git changes; copilotStatus=${copilotStatus})\n`,
     );
   } else {
-    const pkgInfo = await inspectPackageScripts(input.workspacePath);
+    const pkgInfo =
+      manifest.ecosystem === "go"
+        ? await inspectGoModule(manifestWorkDir)
+        : manifest.ecosystem === "npm"
+          ? await inspectPackageScripts(manifestWorkDir)
+          : {
+              packageName: null,
+              detectedScripts: [],
+              recommendedVerifyCommands: [],
+            };
     const commandsToRun =
       input.commands !== undefined ? input.commands : pkgInfo.recommendedVerifyCommands;
 
     for (const cmd of commandsToRun) {
       const trimmed = cmd.trim();
       if (!trimmed) continue;
-      process.stderr.write(`[verify] --> ${input.plan.targetRepo}: ${trimmed}\n`);
-      const step = await execShellStep(trimmed, input.workspacePath, timeoutMs, exec);
+      process.stderr.write(
+        `[verify] --> ${input.plan.targetRepo}${manifest.manifestDir ? ` (${manifest.manifestDir})` : ""}: ${trimmed}\n`,
+      );
+      const step = await execShellStep(trimmed, manifestWorkDir, timeoutMs, exec);
       commandResults.push(step);
       process.stderr.write(
         `[verify] <-- ${input.plan.targetRepo}: ${trimmed} exit=${step.exitCode} (${step.durationMs}ms)\n`,

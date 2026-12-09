@@ -1,4 +1,13 @@
-import type { GitHubRepoClient } from "../services/github/client.ts";
+import {
+  GitHubClientError,
+  type GitHubRepoClient,
+} from "../services/github/client.ts";
+import {
+  analyzeGoMod,
+  checkPackageSatisfiedInGoMod,
+  parseGoMod,
+  type GoModDocument,
+} from "../services/go/gomod.ts";
 import {
   analyzePackageLock,
   checkPackageSatisfiedInLockfile,
@@ -12,6 +21,10 @@ import {
   type UpgradeKind,
 } from "../services/npm/lockfile.ts";
 import { resolveConfiguredRepoBaseBranch } from "../shared/ownership-config.ts";
+import {
+  resolveManifest,
+  type ManifestEcosystem,
+} from "./manifest.ts";
 import {
   SEVERITY_RANK,
   type Severity,
@@ -30,6 +43,7 @@ export interface RemediationPackagePlan {
   version: string;
   fixVersion: string | null;
   filePath: string | null;
+  ecosystem?: ManifestEcosystem;
   severity: Severity;
   upgradeKind: UpgradeKind;
   strategy: LockfileStrategy;
@@ -40,6 +54,7 @@ export interface RemediationPackagePlan {
   cves: string[];
   cveDetails: CVEInfo[];
   findingIds: string[];
+  portalUrls?: string[];
 }
 
 export type BranchResolutionSource = "config" | "github-default" | "reported";
@@ -50,6 +65,9 @@ export interface RemediationPlan {
   branch: string;
   reportedBranch?: string;
   branchSource?: BranchResolutionSource;
+  ecosystem?: ManifestEcosystem;
+  /** Relative directory of the manifest inside targetRepo ("" for repository root). */
+  manifestDir?: string;
   ownership: "owned-library" | "consumer-repo";
   maxSeverity: Severity;
   packageCount: number;
@@ -61,6 +79,7 @@ export interface RemediationPlan {
   cves: string[];
   cveDetails: CVEInfo[];
   findingIds: string[];
+  portalUrls?: string[];
 }
 
 export interface PlanRemediationsOptions {
@@ -118,6 +137,8 @@ interface ConsumerGroup {
   version: string;
   fixVersion: string;
   filePath: string;
+  manifestDir: string;
+  ecosystem: ManifestEcosystem;
   findings: VulnerabilityFinding[];
 }
 
@@ -135,6 +156,7 @@ interface UpstreamPackageAccumulator {
   version: string;
   fixVersion: string;
   filePath: string;
+  ecosystem: ManifestEcosystem;
   maxSeverity: Severity;
   upgradeKind: UpgradeKind;
   strategy: LockfileStrategy;
@@ -145,6 +167,7 @@ interface UpstreamPackageAccumulator {
   cves: Set<string>;
   cveSeverities: Map<string, Severity>;
   findingIds: Set<string>;
+  portalUrls: Set<string>;
 }
 
 interface RepoPlanAccumulator {
@@ -152,7 +175,21 @@ interface RepoPlanAccumulator {
   branch: string;
   reportedBranch: string;
   branchSource: BranchResolutionSource;
+  ecosystem: ManifestEcosystem;
+  manifestDir: string;
   packages: Map<string, UpstreamPackageAccumulator>;
+}
+
+function isGitHubNotFoundError(err: unknown): boolean {
+  if (err instanceof GitHubClientError) {
+    return err.code === "GH_NOT_FOUND";
+  }
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "GH_NOT_FOUND"
+  );
 }
 
 function higherSeverity(a: Severity, b: Severity): Severity {
@@ -186,7 +223,7 @@ export async function planRemediations(
   const github = options.github;
   const strictGitHub = options.strictGitHub ?? true;
 
-  // Stage 1: Group per (consumerRepo, branch, component, version)
+  // Stage 1: Group per (consumerRepo, branch, ecosystem, filePath, component, version)
   const consumerGroups = new Map<string, ConsumerGroup>();
   for (const f of findings) {
     const repo = f.detectedIn.repository.trim().replace(/^\/+|\/+$/g, "");
@@ -196,9 +233,13 @@ export async function planRemediations(
 
     const version = f.installedVersion.trim();
     const fixVersion = (f.recommendedVersion ?? f.fixedVersion ?? "").trim();
-    const filePath = f.detectedIn.manifestPath?.trim() || "/package-lock.json";
+    const resolvedManifest = resolveManifest(
+      f.detectedIn.manifestPath,
+      f.dependency.ecosystem,
+    );
+    const filePath = resolvedManifest.filePath;
     const keyVer = version || fixVersion;
-    const ck = `${repo}:${branch}:${component}@${keyVer}`;
+    const ck = `${repo}:${branch}:${resolvedManifest.ecosystem}:${filePath}:${component}@${keyVer}`;
 
     let cg = consumerGroups.get(ck);
     if (!cg) {
@@ -209,6 +250,8 @@ export async function planRemediations(
         version,
         fixVersion,
         filePath,
+        manifestDir: resolvedManifest.manifestDir,
+        ecosystem: resolvedManifest.ecosystem,
         findings: [],
       };
       consumerGroups.set(ck, cg);
@@ -227,7 +270,7 @@ export async function planRemediations(
     branch: string,
     filePath: string,
   ): Promise<string | null> {
-    if (!github) return null;
+    if (!github || !filePath) return null;
     const cacheKey = `${repo}@${branch}:${filePath}`;
     if (lockfileCache.has(cacheKey)) {
       return lockfileCache.get(cacheKey) ?? null;
@@ -239,7 +282,10 @@ export async function planRemediations(
       lockfileCache.set(cacheKey, content);
       return content;
     } catch (err) {
-      if (strictGitHub) {
+      // Missing manifest files (GH_NOT_FOUND) degrade to a lockfileWarning + fallback
+      // so a single repo without that manifest does not abort the entire multi-repo batch.
+      // Auth, forbidden, timeout, and API errors still fail fast under strictGitHub.
+      if (strictGitHub && !isGitHubNotFoundError(err)) {
         throw err;
       }
       lockfileCache.set(cacheKey, null);
@@ -260,25 +306,61 @@ export async function planRemediations(
     let upgradeKind: UpgradeKind = classifySemverUpgrade(cg.version, cg.fixVersion);
     let strategy: LockfileStrategy = "needs_review";
 
-    // 1. Live lockfile attribution when GitHub client is available
+    if (cg.ecosystem === "unsupported") {
+      lockfileWarnings.push({
+        repository: cg.consumerRepo,
+        branch: cg.branch,
+        filePath: cg.filePath || "(unknown)",
+        error: `Unsupported manifest "${cg.filePath || "(none)"}"; automated manifest analysis currently supports package-lock.json and go.mod only.`,
+      });
+      return {
+        targetRepos: [cg.consumerRepo],
+        attributionSource: "consumer-fallback",
+        upgradeKind,
+        strategy: "needs_review",
+        paths,
+      };
+    }
+
+    // 1. Live manifest attribution when GitHub client is available
     const lockText = await fetchLockfile(cg.consumerRepo, cg.branch, cg.filePath);
     if (lockText) {
       try {
-        const analysis = analyzePackageLock(
-          lockText,
-          cg.consumerRepo,
-          cg.component,
-          cg.version,
-          cg.fixVersion,
-          rules,
-        );
-        paths = analysis.paths;
-        upgradeKind = analysis.upgradeKind;
-        strategy = analysis.strategy;
+        if (cg.ecosystem === "npm") {
+          const analysis = analyzePackageLock(
+            lockText,
+            cg.consumerRepo,
+            cg.component,
+            cg.version,
+            cg.fixVersion,
+            rules,
+          );
+          paths = analysis.paths;
+          upgradeKind = analysis.upgradeKind;
+          strategy = analysis.strategy;
 
-        if (analysis.upstreams.length > 0) {
+          if (analysis.upstreams.length > 0) {
+            return {
+              targetRepos: [...new Set(analysis.upstreams.map((u) => u.repo))].sort(),
+              attributionSource: "lockfile",
+              upgradeKind,
+              strategy,
+              paths,
+            };
+          }
+        } else if (cg.ecosystem === "go") {
+          const analysis = analyzeGoMod(
+            lockText,
+            cg.consumerRepo,
+            cg.component,
+            cg.version,
+            cg.fixVersion,
+          );
+          paths = analysis.paths;
+          upgradeKind = analysis.upgradeKind;
+          strategy = analysis.strategy;
           return {
-            targetRepos: [...new Set(analysis.upstreams.map((u) => u.repo))].sort(),
+            targetRepos: [cg.consumerRepo],
             attributionSource: "lockfile",
             upgradeKind,
             strategy,
@@ -398,7 +480,15 @@ export async function planRemediations(
 
     for (const targetRepo of attr.targetRepos) {
       const targetBranchInfo = await resolveTargetBranch(targetRepo, cg.branch);
-      const rk = `${targetRepo}:${targetBranchInfo.branch}`;
+      const isOwnedLibraryTarget =
+        targetRepo.toLowerCase() !== cg.consumerRepo.toLowerCase();
+      const targetManifestDir = isOwnedLibraryTarget ? "" : cg.manifestDir;
+      const targetFilePath = isOwnedLibraryTarget
+        ? cg.ecosystem === "go"
+          ? "/go.mod"
+          : "/package-lock.json"
+        : cg.filePath;
+      const rk = `${targetRepo}:${targetBranchInfo.branch}:${cg.ecosystem}:${targetManifestDir}`;
       let rg = repoGroups.get(rk);
       if (!rg) {
         rg = {
@@ -406,6 +496,8 @@ export async function planRemediations(
           branch: targetBranchInfo.branch,
           reportedBranch: cg.branch,
           branchSource: targetBranchInfo.source,
+          ecosystem: cg.ecosystem,
+          manifestDir: targetManifestDir,
           packages: new Map(),
         };
         repoGroups.set(rk, rg);
@@ -419,7 +511,8 @@ export async function planRemediations(
           component: cg.component,
           version: cg.version,
           fixVersion: cg.fixVersion,
-          filePath: cg.filePath,
+          filePath: targetFilePath,
+          ecosystem: cg.ecosystem,
           maxSeverity: "UNKNOWN",
           upgradeKind: attr.upgradeKind,
           strategy: attr.strategy,
@@ -430,6 +523,7 @@ export async function planRemediations(
           cves: new Set(),
           cveSeverities: new Map(),
           findingIds: new Set(),
+          portalUrls: new Set(),
         };
         rg.packages.set(pk, acc);
       } else {
@@ -454,20 +548,25 @@ export async function planRemediations(
         if (f.id) {
           acc.findingIds.add(f.id);
         }
+        const url = f.portalUrl?.trim();
+        if (url) {
+          acc.portalUrls.add(url);
+        }
       }
     }
   }
 
-  // Stage 3: Pre-check target branch lockfiles when targetBranch !== reportedBranch,
+  // Stage 3: Pre-check target branch manifests when targetBranch !== reportedBranch,
   // then materialize deterministic RemediationPlan[] for still-vulnerable packages.
   const targetLockfileIndexCache = new Map<string, LockfileVersionIndex | null>();
+  const targetGoModCache = new Map<string, GoModDocument | null>();
 
   async function fetchTargetLockfileIndex(
     repo: string,
     branch: string,
     filePath: string,
   ): Promise<LockfileVersionIndex | null> {
-    if (!github) return null;
+    if (!github || !filePath) return null;
     const cacheKey = `${repo}@${branch}:${filePath}`;
     if (targetLockfileIndexCache.has(cacheKey)) {
       return targetLockfileIndexCache.get(cacheKey) ?? null;
@@ -483,6 +582,29 @@ export async function planRemediations(
       // Conservative: if the target branch has no package-lock.json (e.g. a library
       // that does not commit a lockfile) or cannot be read, keep the plan item.
       targetLockfileIndexCache.set(cacheKey, null);
+      return null;
+    }
+  }
+
+  async function fetchTargetGoMod(
+    repo: string,
+    branch: string,
+    filePath: string,
+  ): Promise<GoModDocument | null> {
+    if (!github || !filePath) return null;
+    const cacheKey = `${repo}@${branch}:${filePath}`;
+    if (targetGoModCache.has(cacheKey)) {
+      return targetGoModCache.get(cacheKey) ?? null;
+    }
+
+    try {
+      const sha = await github.getBranchSha(repo, branch);
+      const content = await github.getFileAtSha(repo, sha, filePath);
+      const doc = parseGoMod(content);
+      targetGoModCache.set(cacheKey, doc);
+      return doc;
+    } catch {
+      targetGoModCache.set(cacheKey, null);
       return null;
     }
   }
@@ -518,37 +640,69 @@ export async function planRemediations(
     for (const pk of [...rg.packages.keys()].sort()) {
       const acc = rg.packages.get(pk)!;
 
-      if (shouldPrecheckTargetBranch) {
-        const lockfilePath =
-          groupOwnership === "owned-library"
-            ? "/package-lock.json"
-            : acc.filePath || "/package-lock.json";
-        const targetIndex = await fetchTargetLockfileIndex(
-          rg.targetRepo,
-          rg.branch,
-          lockfilePath,
-        );
-        if (targetIndex) {
-          const check = checkPackageSatisfiedInLockfile(
-            targetIndex,
-            acc.component,
-            acc.fixVersion || null,
+      if (shouldPrecheckTargetBranch && rg.ecosystem !== "unsupported") {
+        if (rg.ecosystem === "npm") {
+          const lockfilePath =
+            groupOwnership === "owned-library"
+              ? "/package-lock.json"
+              : acc.filePath || "/package-lock.json";
+          const targetIndex = await fetchTargetLockfileIndex(
+            rg.targetRepo,
+            rg.branch,
+            lockfilePath,
           );
-          if (check.satisfied) {
-            alreadyFixed.push({
-              targetRepo: rg.targetRepo,
-              branch: rg.branch,
-              reportedBranch: rg.reportedBranch,
-              branchSource: rg.branchSource,
-              ownership: groupOwnership,
-              component: acc.component,
-              reportedVersion: acc.version,
-              fixVersion: acc.fixVersion || null,
-              resolvedVersions: check.resolvedVersions,
-              cves: [...acc.cves].sort(),
-              note: check.note,
-            });
-            continue;
+          if (targetIndex) {
+            const check = checkPackageSatisfiedInLockfile(
+              targetIndex,
+              acc.component,
+              acc.fixVersion || null,
+            );
+            if (check.satisfied) {
+              alreadyFixed.push({
+                targetRepo: rg.targetRepo,
+                branch: rg.branch,
+                reportedBranch: rg.reportedBranch,
+                branchSource: rg.branchSource,
+                ownership: groupOwnership,
+                component: acc.component,
+                reportedVersion: acc.version,
+                fixVersion: acc.fixVersion || null,
+                resolvedVersions: check.resolvedVersions,
+                cves: [...acc.cves].sort(),
+                note: check.note,
+              });
+              continue;
+            }
+          }
+        } else if (rg.ecosystem === "go") {
+          const goModPath = acc.filePath || "/go.mod";
+          const targetGoMod = await fetchTargetGoMod(
+            rg.targetRepo,
+            rg.branch,
+            goModPath,
+          );
+          if (targetGoMod) {
+            const check = checkPackageSatisfiedInGoMod(
+              targetGoMod,
+              acc.component,
+              acc.fixVersion || null,
+            );
+            if (check.satisfied) {
+              alreadyFixed.push({
+                targetRepo: rg.targetRepo,
+                branch: rg.branch,
+                reportedBranch: rg.reportedBranch,
+                branchSource: rg.branchSource,
+                ownership: groupOwnership,
+                component: acc.component,
+                reportedVersion: acc.version,
+                fixVersion: acc.fixVersion || null,
+                resolvedVersions: check.resolvedVersions,
+                cves: [...acc.cves].sort(),
+                note: check.note,
+              });
+              continue;
+            }
           }
         }
       }
@@ -574,6 +728,7 @@ export async function planRemediations(
 
       const findingIds = [...acc.findingIds].sort();
       for (const id of findingIds) allFindingIds.add(id);
+      const portalUrls = [...acc.portalUrls].sort();
 
       dedupParts.push(`${acc.key}->${acc.fixVersion}`);
       pkgPlans.push({
@@ -581,6 +736,7 @@ export async function planRemediations(
         version: acc.version,
         fixVersion: acc.fixVersion || null,
         filePath: acc.filePath || null,
+        ecosystem: acc.ecosystem,
         severity: acc.maxSeverity,
         upgradeKind: acc.upgradeKind,
         strategy: acc.strategy,
@@ -591,6 +747,7 @@ export async function planRemediations(
         cves,
         cveDetails,
         findingIds,
+        ...(portalUrls.length > 0 ? { portalUrls } : {}),
       });
     }
 
@@ -605,16 +762,17 @@ export async function planRemediations(
         a.version.localeCompare(b.version),
     );
 
+    const scopeSuffix = rg.manifestDir ? `:${rg.manifestDir}` : "";
     let dedupKey: string;
     if (pkgPlans.length === 1) {
       const p = pkgPlans[0]!;
       const kv = p.version || p.fixVersion || "unknown";
       dedupKey =
         rg.branch === "main"
-          ? `remediate:${rg.targetRepo}:${p.component}@${kv}`
-          : `remediate:${rg.targetRepo}:${rg.branch}:${p.component}@${kv}`;
+          ? `remediate:${rg.targetRepo}${scopeSuffix}:${p.component}@${kv}`
+          : `remediate:${rg.targetRepo}:${rg.branch}${scopeSuffix}:${p.component}@${kv}`;
     } else {
-      dedupKey = `remediate:${rg.targetRepo}:${rg.branch}:batch-${sha256HexShort(dedupParts.join("|"))}`;
+      dedupKey = `remediate:${rg.targetRepo}:${rg.branch}${scopeSuffix}:batch-${sha256HexShort(dedupParts.join("|"))}`;
     }
 
     const consumers = [...allConsumers].sort();
@@ -638,6 +796,8 @@ export async function planRemediations(
       branch: rg.branch,
       reportedBranch: rg.reportedBranch,
       branchSource: rg.branchSource,
+      ecosystem: rg.ecosystem,
+      manifestDir: rg.manifestDir,
       ownership,
       maxSeverity,
       packageCount: pkgPlans.length,

@@ -416,4 +416,145 @@ describe("domain/remediation-plan", () => {
     expect(consumerFixed.reportedBranch).toBe("main");
     expect(consumerFixed.resolvedVersions).toEqual(["3.0.8"]);
   });
+
+  test("plans Go subdirectory manifests (/services/mock-api/go.mod) and degrades GH_NOT_FOUND to warning", async () => {
+    const { GitHubClientError } = await import("../../src/services/github/client.ts");
+
+    const goModContent = [
+      "module github.com/acme-org/demo-monorepo/services/mock-api",
+      "go 1.22",
+      "require (",
+      "\tgolang.org/x/net v0.23.0 // indirect",
+      ")",
+    ].join("\n");
+
+    const fetchedPaths: string[] = [];
+    const mockGh: GitHubRepoClient = {
+      async getDefaultBranch() {
+        return "main";
+      },
+      async getBranchSha() {
+        return "sha-main";
+      },
+      async getFileAtSha(repo, _sha, filePath) {
+        fetchedPaths.push(`${repo}:${filePath}`);
+        if (
+          repo === "acme-org/demo-monorepo" &&
+          filePath === "/services/mock-api/go.mod"
+        ) {
+          return goModContent;
+        }
+        throw new GitHubClientError({
+          code: "GH_NOT_FOUND",
+          httpStatus: 502,
+          message: `File "${filePath}" not found in ${repo}`,
+          hint: "Verify the manifest path exists on that branch.",
+        });
+      },
+    };
+
+    const rawWiz = {
+      data: {
+        vulnerabilityFindings: {
+          nodes: [
+            {
+              id: "f-go-1",
+              name: "CVE-2024-45338",
+              detailedName: "golang.org/x/net",
+              severity: "HIGH",
+              status: "OPEN",
+              version: "0.23.0",
+              fixedVersion: "0.33.0",
+              locationPath: "/services/mock-api/go.mod",
+              artifactType: {
+                group: "CODE_LIBRARY",
+                codeLibraryLanguage: "GO",
+              },
+              vulnerableAsset: {
+                name: "acme-org/demo-monorepo/main",
+                repositoryName: "acme-org/demo-monorepo",
+              },
+            },
+            {
+              id: "f-missing-lock",
+              name: "CVE-2026-111111",
+              detailedName: "lodash",
+              severity: "HIGH",
+              status: "OPEN",
+              version: "4.17.20",
+              fixedVersion: "4.17.21",
+              locationPath: "/package-lock.json",
+              vulnerableAsset: {
+                name: "acme-org/no-lockfile-repo/main",
+                repositoryName: "acme-org/no-lockfile-repo",
+              },
+            },
+            {
+              id: "f-py-unsupported",
+              name: "CVE-2026-222222",
+              detailedName: "urllib3",
+              severity: "HIGH",
+              status: "OPEN",
+              version: "1.26.0",
+              fixedVersion: "2.2.2",
+              locationPath: "/scripts/requirements.txt",
+              artifactType: {
+                group: "CODE_LIBRARY",
+                codeLibraryLanguage: "PYTHON",
+              },
+              vulnerableAsset: {
+                name: "acme-org/py-tool/main",
+                repositoryName: "acme-org/py-tool",
+              },
+            },
+          ],
+        },
+      },
+    };
+
+    const ingested = ingestVulnerabilities(wizGraphQLAdapter, rawWiz);
+    const planned = await planRemediations(ingested.findings, {
+      github: mockGh,
+      strictGitHub: true,
+    });
+
+    // Go finding fetched /services/mock-api/go.mod (NOT /package-lock.json)
+    expect(fetchedPaths).toContain(
+      "acme-org/demo-monorepo:/services/mock-api/go.mod",
+    );
+    expect(fetchedPaths).not.toContain(
+      "acme-org/demo-monorepo:/package-lock.json",
+    );
+    // Unsupported requirements.txt was never fetched from GitHub
+    expect(fetchedPaths).not.toContain(
+      "acme-org/py-tool:/scripts/requirements.txt",
+    );
+
+    const goPlan = planned.plans.find(
+      (p) => p.targetRepo === "acme-org/demo-monorepo",
+    )!;
+    expect(goPlan.ecosystem).toBe("go");
+    expect(goPlan.manifestDir).toBe("services/mock-api");
+    expect(goPlan.packages[0]?.filePath).toBe("/services/mock-api/go.mod");
+    expect(goPlan.packages[0]?.strategy).toBe("upgrade_direct");
+    expect(goPlan.packages[0]?.attributionSource).toBe("lockfile");
+
+    // GH_NOT_FOUND degraded to a warning instead of aborting the batch
+    const missingLockPlan = planned.plans.find(
+      (p) => p.targetRepo === "acme-org/no-lockfile-repo",
+    )!;
+    expect(missingLockPlan.ecosystem).toBe("npm");
+    expect(missingLockPlan.packages[0]?.attributionSource).toBe("consumer-fallback");
+    expect(
+      planned.lockfileWarnings.some(
+        (w) => w.repository === "acme-org/no-lockfile-repo",
+      ),
+    ).toBe(true);
+
+    // Unsupported manifest is clearly labeled
+    const pyPlan = planned.plans.find((p) => p.targetRepo === "acme-org/py-tool")!;
+    expect(pyPlan.ecosystem).toBe("unsupported");
+    expect(pyPlan.manifestDir).toBe("scripts");
+    expect(pyPlan.packages[0]?.strategy).toBe("needs_review");
+  });
 });

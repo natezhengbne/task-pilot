@@ -1,11 +1,17 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { resolvePlanManifest } from "./manifest.ts";
 import type { RemediationPlan } from "./remediation-plan.ts";
 import type { LockfileCheckStatus, LockfileVersionSatisfaction } from "../services/npm/lockfile.ts";
 
 export const DEFAULT_REMEDIATION_SKILL_PATH = resolve(
   import.meta.dir,
   "../../skills/npm-remediation/SKILL.md",
+);
+
+export const DEFAULT_GO_REMEDIATION_SKILL_PATH = resolve(
+  import.meta.dir,
+  "../../skills/go-remediation/SKILL.md",
 );
 
 export const DEFAULT_VERSIONING_SKILL_PATH = resolve(
@@ -276,6 +282,8 @@ export function buildCopilotRemediationPrompt(
   }));
 
   const impactScope = options.impactScope ?? inferImpactScope(plan);
+  const manifest = resolvePlanManifest(plan);
+  const isGo = manifest.ecosystem === "go";
 
   lines.push("# Task Brief");
   lines.push("");
@@ -290,24 +298,42 @@ export function buildCopilotRemediationPrompt(
     }`,
   );
   lines.push(`- **Impact Scope**: \`${impactScope}\``);
-  lines.push("- **Package Manager**: `npm`");
-  lines.push(
-    options.depsInstalled
-      ? "- **Install Mode**: `pre-installed` (`node_modules` is already present in this cached workspace; do NOT delete `node_modules`)."
-      : "- **Install Mode**: `deferred` (dependencies were intentionally NOT installed before patching; do NOT run `npm install` before editing `package.json`).",
-  );
-  if (options.allowUnrelated403Overrides === false) {
+  lines.push(`- **Package Manager**: \`${isGo ? "go" : "npm"}\``);
+  if (isGo || manifest.manifestDir) {
+    if (manifest.filePath) {
+      lines.push(`- **Manifest Path**: \`${manifest.filePath}\``);
+    }
     lines.push(
-      "- **Unrelated 403 Scope Expansion**: `forbidden` (if `npm install` fails with HTTP 403 on an unrelated package, stop and report `REGISTRY_BLOCKED_UNRELATED`).",
+      `- **Working Directory**: \`${manifest.manifestDir || "."}\`${
+        manifest.manifestDir
+          ? " (run all package manager and verification commands inside this subdirectory)"
+          : ""
+      }`,
     );
-  } else if (options.allowUnrelated403Overrides === true) {
+  }
+  if (!isGo) {
     lines.push(
-      "- **Unrelated 403 Scope Expansion**: `allowed` (follow the ownership-aware HTTP 403 guidance below).",
+      options.depsInstalled
+        ? "- **Install Mode**: `pre-installed` (`node_modules` is already present in this cached workspace; do NOT delete `node_modules`)."
+        : "- **Install Mode**: `deferred` (dependencies were intentionally NOT installed before patching; do NOT run `npm install` before editing `package.json`).",
     );
+    if (options.allowUnrelated403Overrides === false) {
+      lines.push(
+        "- **Unrelated 403 Scope Expansion**: `forbidden` (if `npm install` fails with HTTP 403 on an unrelated package, stop and report `REGISTRY_BLOCKED_UNRELATED`).",
+      );
+    } else if (options.allowUnrelated403Overrides === true) {
+      lines.push(
+        "- **Unrelated 403 Scope Expansion**: `allowed` (follow the ownership-aware HTTP 403 guidance below).",
+      );
+    }
   }
   if (options.detectedScripts && options.detectedScripts.length > 0) {
     lines.push(
-      `- **Verification Scripts**: ${options.detectedScripts.map((s) => `\`npm run ${s}\``).join(", ")}`,
+      `- **Verification Scripts**: ${options.detectedScripts.map((s) => (isGo ? `\`${s}\`` : `\`npm run ${s}\``)).join(", ")}`,
+    );
+  } else if (isGo) {
+    lines.push(
+      "- **Verification Scripts**: `go build ./...`, `go test ./...`",
     );
   } else {
     lines.push(
@@ -333,7 +359,9 @@ export function buildCopilotRemediationPrompt(
       );
     } else if (insight.isDirectDependency) {
       lines.push(
-        `  - **Direct dependency**: \`${pkg.component}\` is declared directly in this repository; upgrade it directly in \`package.json\`.`,
+        isGo
+          ? `  - **Direct Go module**: \`${pkg.component}\` is declared in \`go.mod\`; upgrade it via \`go get ${pkg.component}@v${pkg.fixVersion?.replace(/^v/, "") || "latest"}\` and \`go mod tidy\`.`
+          : `  - **Direct dependency**: \`${pkg.component}\` is declared directly in this repository; upgrade it directly in \`package.json\`.`,
       );
     }
     if (pkg.paths.length > 0) {
@@ -348,9 +376,12 @@ export function buildCopilotRemediationPrompt(
   lines.push("");
   lines.push("---");
   lines.push("");
-  lines.push(loadRemediationSkill(options.skillPath));
+  const resolvedSkillPath =
+    options.skillPath ??
+    (isGo ? DEFAULT_GO_REMEDIATION_SKILL_PATH : DEFAULT_REMEDIATION_SKILL_PATH);
+  lines.push(loadRemediationSkill(resolvedSkillPath));
 
-  if (options.versioningSkillPath !== null) {
+  if (!isGo && options.versioningSkillPath !== null) {
     lines.push("");
     lines.push("---");
     lines.push("");
@@ -593,6 +624,14 @@ export function buildDraftPrBody(input: DraftPrBodyInput): string {
   );
   lines.push("");
   lines.push(`- **Ownership**: \`${plan.ownership}\``);
+  const manifest = resolvePlanManifest(plan);
+  if (manifest.ecosystem !== "npm" || manifest.manifestDir) {
+    lines.push(
+      `- **Ecosystem / Manifest**: \`${manifest.ecosystem}\`${
+        manifest.filePath ? ` (\`${manifest.filePath}\`)` : ""
+      }`,
+    );
+  }
   if (plan.reportedBranch && plan.reportedBranch !== baseBranch) {
     const sourceDetail =
       plan.branchSource === "config"
@@ -637,6 +676,21 @@ export function buildDraftPrBody(input: DraftPrBodyInput): string {
       for (const p of pkg.paths.slice(0, 5)) {
         lines.push(`- \`${p.join(" -> ")}\``);
       }
+    }
+  }
+
+  const wizRefs = plan.packages.flatMap((pkg) =>
+    (pkg.portalUrls ?? []).map((url) => ({ component: pkg.component, url })),
+  );
+  if (wizRefs.length > 0) {
+    lines.push("");
+    lines.push("## Wiz References");
+    lines.push("");
+    for (const ref of wizRefs.slice(0, 15)) {
+      lines.push(`- \`${ref.component}\`: [View finding in Wiz](${ref.url})`);
+    }
+    if (wizRefs.length > 15) {
+      lines.push(`- ...and ${wizRefs.length - 15} more finding link(s)`);
     }
   }
 

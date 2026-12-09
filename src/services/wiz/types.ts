@@ -9,8 +9,14 @@ export interface WizVulnerableAsset {
   repositoryName?: string | null;
 }
 
+export interface WizArtifactType {
+  group?: string | null;
+  codeLibraryLanguage?: string | null;
+}
+
 export interface WizRawVulnerabilityNode {
   id?: string | null;
+  portalUrl?: string | null;
   name?: string | null;
   detailedName?: string | null;
   description?: string | null;
@@ -22,6 +28,7 @@ export interface WizRawVulnerabilityNode {
   locationPath?: string | null;
   detectionMethod?: string | null;
   codeLibraryLanguage?: string | null;
+  artifactType?: WizArtifactType | null;
   transitivity?: string | null;
   rootComponent?: { name?: string | null } | null;
   vulnerableAsset?: WizVulnerableAsset | null;

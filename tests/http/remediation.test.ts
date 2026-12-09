@@ -804,7 +804,7 @@ describe("http/remediation", () => {
       await Bun.write(
         join(tempDir, "package.json"),
         JSON.stringify({
-          name: "ux-embedded-operation-bar",
+          name: "web-app-bar",
           scripts: { build: "webpack", test: "jest" },
         }),
       );
@@ -813,7 +813,7 @@ describe("http/remediation", () => {
         JSON.stringify({
           lockfileVersion: 3,
           packages: {
-            "": { name: "ux-embedded-operation-bar" },
+            "": { name: "web-app-bar" },
             "node_modules/shell-quote": { version: "1.12.0" },
           },
         }),
@@ -881,7 +881,7 @@ describe("http/remediation", () => {
       await Bun.write(
         join(tempDir, "package.json"),
         JSON.stringify({
-          name: "ux-embedded-operation-bar",
+          name: "web-app-bar",
           scripts: { build: "mmscore build", test: "jest" },
         }),
       );
@@ -890,7 +890,7 @@ describe("http/remediation", () => {
         JSON.stringify({
           lockfileVersion: 3,
           packages: {
-            "": { name: "ux-embedded-operation-bar" },
+            "": { name: "web-app-bar" },
             "node_modules/shell-quote": { version: "1.8.4" },
           },
         }),
@@ -898,9 +898,9 @@ describe("http/remediation", () => {
 
       const consumerPlan: RemediationPlan = {
         ...samplePlan,
-        targetRepo: "komatsu-mts/ux-embedded-operation-bar",
+        targetRepo: "acme-org/web-app-bar",
         ownership: "consumer-repo",
-        consumers: ["komatsu-mts/ux-embedded-operation-bar"],
+        consumers: ["acme-org/web-app-bar"],
       };
 
       const executedCommands: string[][] = [];
@@ -1130,7 +1130,7 @@ describe("http/remediation", () => {
       await Bun.write(
         join(tempDir, "package.json"),
         JSON.stringify({
-          name: "ux-embedded-operation-bar",
+          name: "web-app-bar",
           scripts: { build: "mmscore build" },
         }),
       );
@@ -1139,7 +1139,7 @@ describe("http/remediation", () => {
         JSON.stringify({
           lockfileVersion: 3,
           packages: {
-            "": { name: "ux-embedded-operation-bar" },
+            "": { name: "web-app-bar" },
             "node_modules/shell-quote": { version: "1.8.4" },
           },
         }),
@@ -1147,9 +1147,9 @@ describe("http/remediation", () => {
 
       const consumerPlan: RemediationPlan = {
         ...samplePlan,
-        targetRepo: "komatsu-mts/ux-embedded-operation-bar",
+        targetRepo: "acme-org/web-app-bar",
         ownership: "consumer-repo",
-        consumers: ["komatsu-mts/ux-embedded-operation-bar"],
+        consumers: ["acme-org/web-app-bar"],
       };
 
       const workspace = {
@@ -1161,7 +1161,7 @@ describe("http/remediation", () => {
         cacheHit: true,
         depsInstalled: false,
         installDurationMs: 0,
-        packageName: "ux-embedded-operation-bar",
+        packageName: "web-app-bar",
         detectedScripts: ["build"],
         recommendedVerifyCommands: ["npm run build"],
         plan: consumerPlan,
@@ -1428,7 +1428,7 @@ describe("http/remediation", () => {
       await Bun.write(
         join(tempDir, "package.json"),
         JSON.stringify({
-          name: "ux-embedded-operation-bar",
+          name: "web-app-bar",
           scripts: { build: "mmscore build" },
         }),
       );
@@ -1437,7 +1437,7 @@ describe("http/remediation", () => {
         JSON.stringify({
           lockfileVersion: 3,
           packages: {
-            "": { name: "ux-embedded-operation-bar" },
+            "": { name: "web-app-bar" },
             "node_modules/shell-quote": { version: "1.12.0" },
           },
         }),
@@ -1445,9 +1445,9 @@ describe("http/remediation", () => {
 
       const consumerPlan: RemediationPlan = {
         ...samplePlan,
-        targetRepo: "komatsu-mts/ux-embedded-operation-bar",
+        targetRepo: "acme-org/web-app-bar",
         ownership: "consumer-repo",
-        consumers: ["komatsu-mts/ux-embedded-operation-bar"],
+        consumers: ["acme-org/web-app-bar"],
       };
 
       const workspace = {
@@ -1459,7 +1459,7 @@ describe("http/remediation", () => {
         cacheHit: true,
         depsInstalled: false,
         installDurationMs: 0,
-        packageName: "ux-embedded-operation-bar",
+        packageName: "web-app-bar",
         detectedScripts: ["build"],
         recommendedVerifyCommands: ["npm run build"],
         plan: consumerPlan,

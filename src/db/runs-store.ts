@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { formatPlanTrackingKey } from "../domain/manifest.ts";
 import type { RemediationPlan } from "../domain/remediation-plan.ts";
 
 export type RunStatus =
@@ -804,7 +805,7 @@ export class RunsStore {
       for (const plan of plans) {
         upsertRepo.run(
           runId,
-          plan.targetRepo,
+          formatPlanTrackingKey(plan),
           plan.branch || "main",
           plan.ownership,
           plan.maxSeverity,
@@ -834,6 +835,8 @@ export class RunsStore {
   }
 
   updateRepo(runId: string, targetRepo: string, patch: UpdateRepoPatch): void {
+    const resolvedRepo = patch.plan ? formatPlanTrackingKey(patch.plan) : targetRepo;
+    targetRepo = resolvedRepo;
     const ts = nowIso();
     const tx = this.db.transaction(() => {
       this.ensureRun(runId, {

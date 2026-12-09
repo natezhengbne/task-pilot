@@ -148,7 +148,7 @@ describe("db/runs-store", () => {
         ...makePlan("acme-org/ux-utilities", "CRITICAL"),
         packageCount: 2,
         cveCount: 3,
-        consumers: ["acme-org/ux-embedded-operation-bar"],
+        consumers: ["acme-org/web-app-bar"],
         rootComponents: ["@acme-org/ux-utilities"],
         packages: [
           {
@@ -161,7 +161,7 @@ describe("db/runs-store", () => {
             strategy: "upgrade_upstream",
             attributionSource: "lockfile",
             paths: [],
-            consumers: ["acme-org/ux-embedded-operation-bar"],
+            consumers: ["acme-org/web-app-bar"],
             rootComponents: ["@acme-org/ux-utilities"],
             cves: ["CVE-2026-102422", "CVE-2026-13311"],
             cveDetails: [
@@ -180,7 +180,7 @@ describe("db/runs-store", () => {
             strategy: "upgrade_upstream",
             attributionSource: "lockfile",
             paths: [],
-            consumers: ["acme-org/ux-embedded-operation-bar"],
+            consumers: ["acme-org/web-app-bar"],
             rootComponents: ["@acme-org/ux-utilities"],
             cves: ["CVE-2026-102282"],
             cveDetails: [{ name: "CVE-2026-102282", severity: "HIGH" }],
@@ -201,7 +201,7 @@ describe("db/runs-store", () => {
 
       const snap = store.getRunSnapshot("n8n-rich")!;
       expect(snap.run.runType).toBe("wiz-remediation");
-      expect(snap.repos[0]?.consumers).toEqual(["acme-org/ux-embedded-operation-bar"]);
+      expect(snap.repos[0]?.consumers).toEqual(["acme-org/web-app-bar"]);
       expect(snap.repos[0]?.rootComponents).toEqual(["@acme-org/ux-utilities"]);
       expect(snap.repos[0]?.packages).toHaveLength(2);
       expect(snap.repos[0]?.packages[0]?.component).toBe("shell-quote");
@@ -333,6 +333,45 @@ describe("db/runs-store", () => {
       expect(seeded.allocateRunId()).toBe("run-9");
     } finally {
       seeded.close();
+    }
+  });
+
+  test("tracks multiple monorepo subdirectory plans independently without overwriting each other", () => {
+    const store = new RunsStore(":memory:");
+    try {
+      const rootNpmPlan: RemediationPlan = {
+        ...makePlan("acme-org/demo-monorepo", "HIGH"),
+        ecosystem: "npm",
+        manifestDir: "",
+      };
+      const goSubPlan: RemediationPlan = {
+        ...makePlan("acme-org/demo-monorepo", "HIGH"),
+        ecosystem: "go",
+        manifestDir: "services/mock-api",
+      };
+
+      store.recordPlans("run-mono", [rootNpmPlan, goSubPlan]);
+      store.updateRepo("run-mono", goSubPlan.targetRepo, {
+        plan: goSubPlan,
+        status: "completed",
+        prUrl: "https://github.com/acme-org/demo-monorepo/pull/10",
+      });
+
+      const snap = store.getRunSnapshot("run-mono")!;
+      expect(snap.repos).toHaveLength(2);
+      const rootRow = snap.repos.find(
+        (r) => r.targetRepo === "acme-org/demo-monorepo",
+      );
+      const goRow = snap.repos.find(
+        (r) => r.targetRepo === "acme-org/demo-monorepo (services/mock-api)",
+      );
+      expect(rootRow?.status).toBe("pending");
+      expect(goRow?.status).toBe("completed");
+      expect(goRow?.prUrl).toBe(
+        "https://github.com/acme-org/demo-monorepo/pull/10",
+      );
+    } finally {
+      store.close();
     }
   });
 });

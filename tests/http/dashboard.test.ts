@@ -313,28 +313,28 @@ describe("http/dashboard", () => {
     try {
       const uxCorePlan: RemediationPlan = {
         ...samplePlan,
-        dedupKey: "remediate:acme-org/ux-core:shell-quote@1.8.4",
-        targetRepo: "acme-org/ux-core",
+        dedupKey: "remediate:acme-org/shared-core:shell-quote@1.8.4",
+        targetRepo: "acme-org/shared-core",
       };
       const opBarPlan: RemediationPlan = {
         ...samplePlan,
-        dedupKey: "remediate:acme-org/ux-embedded-operation-bar:shell-quote@1.8.4",
-        targetRepo: "acme-org/ux-embedded-operation-bar",
+        dedupKey: "remediate:acme-org/web-app-bar:shell-quote@1.8.4",
+        targetRepo: "acme-org/web-app-bar",
         ownership: "consumer-repo",
       };
 
-      // Run 1: ux-core needed no changes, ux-embedded-operation-bar opened a PR
+      // Run 1: shared-core needed no changes, web-app-bar opened a PR
       runsStore.recordIngest("run-with-pr", {
         source: "wiz-graphql",
         totalFindings: 2,
       });
       runsStore.recordPlans("run-with-pr", [uxCorePlan, opBarPlan]);
-      runsStore.updateRepo("run-with-pr", "acme-org/ux-core", {
+      runsStore.updateRepo("run-with-pr", "acme-org/shared-core", {
         status: "completed",
       });
-      runsStore.updateRepo("run-with-pr", "acme-org/ux-embedded-operation-bar", {
+      runsStore.updateRepo("run-with-pr", "acme-org/web-app-bar", {
         status: "completed",
-        prUrl: "https://github.com/acme-org/ux-embedded-operation-bar/pull/42",
+        prUrl: "https://github.com/acme-org/web-app-bar/pull/42",
         autoFinalize: true,
       });
 
@@ -344,7 +344,7 @@ describe("http/dashboard", () => {
         totalFindings: 1,
       });
       runsStore.recordPlans("run-no-pr", [uxCorePlan]);
-      runsStore.updateRepo("run-no-pr", "acme-org/ux-core", {
+      runsStore.updateRepo("run-no-pr", "acme-org/shared-core", {
         status: "completed",
         autoFinalize: true,
       });
@@ -358,8 +358,8 @@ describe("http/dashboard", () => {
       // Run with PR shows subdivided "Needs Review" status + direct clickable PR link
       expect(listHtml).toContain("badge-needs_review");
       expect(listHtml).toContain("Needs Review");
-      expect(listHtml).toContain("https://github.com/acme-org/ux-embedded-operation-bar/pull/42");
-      expect(listHtml).toContain("ux-embedded-operation-bar #42 ↗");
+      expect(listHtml).toContain("https://github.com/acme-org/web-app-bar/pull/42");
+      expect(listHtml).toContain("web-app-bar #42 ↗");
 
       // Run without PR stays "Completed" with "No PR needed"
       expect(listHtml).toContain("badge-completed");

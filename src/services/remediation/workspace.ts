@@ -1,8 +1,10 @@
 import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { resolvePlanManifest } from "../../domain/manifest.ts";
 import type { RemediationPlan } from "../../domain/remediation-plan.ts";
 import { buildRemediationBranchName } from "../../domain/remediation.ts";
+import { parseGoMod } from "../go/gomod.ts";
 import { runCommand, type ExecOptions, type ExecResult } from "../../shared/exec.ts";
 import {
   loadDefaultOwnershipRules,
@@ -110,6 +112,22 @@ function sanitizeRepoDirName(repo: string): string {
     .replace(/[^a-zA-Z0-9._-]+/g, "__");
 }
 
+/**
+ * Computes the flat local cache directory name under `.workspaces/`:
+ * - Root-level manifests (`manifestDir === ""`): `<owner>__<repo>` (unchanged).
+ * - Subdirectory manifests (`manifestDir === "services/mock-api"`):
+ *   `<owner>__<repo>__services__mock-api` (sibling flat directory so multiple
+ *   sub-projects in a monorepo never nest `.git` directories or conflict).
+ */
+export function buildWorkspaceCacheDirName(
+  targetRepo: string,
+  manifestDir?: string,
+): string {
+  const repoPart = sanitizeRepoDirName(targetRepo);
+  const subPart = manifestDir ? sanitizeRepoDirName(manifestDir) : "";
+  return subPart ? `${repoPart}__${subPart}` : repoPart;
+}
+
 export async function inspectPackageScripts(workspacePath: string): Promise<{
   packageName: string | null;
   detectedScripts: string[];
@@ -155,6 +173,37 @@ export async function inspectPackageScripts(workspacePath: string): Promise<{
       packageName,
       detectedScripts,
       recommendedVerifyCommands,
+    };
+  } catch {
+    return {
+      packageName: null,
+      detectedScripts: [],
+      recommendedVerifyCommands: [],
+    };
+  }
+}
+
+export async function inspectGoModule(moduleDir: string): Promise<{
+  packageName: string | null;
+  detectedScripts: string[];
+  recommendedVerifyCommands: string[];
+}> {
+  const goModPath = join(moduleDir, "go.mod");
+  if (!existsSync(goModPath)) {
+    return {
+      packageName: null,
+      detectedScripts: [],
+      recommendedVerifyCommands: [],
+    };
+  }
+
+  try {
+    const raw = await Bun.file(goModPath).text();
+    const doc = parseGoMod(raw);
+    return {
+      packageName: doc?.modulePath ?? null,
+      detectedScripts: ["go build ./...", "go test ./..."],
+      recommendedVerifyCommands: ["go build ./...", "go test ./..."],
     };
   } catch {
     return {
@@ -244,7 +293,14 @@ export async function prepareRemediationWorkspace(
     : DEFAULT_WORKSPACES_ROOT;
   await mkdir(workspacesRoot, { recursive: true });
 
-  const workspacePath = join(workspacesRoot, sanitizeRepoDirName(targetRepo));
+  const manifest = resolvePlanManifest(input.plan);
+  const workspacePath = join(
+    workspacesRoot,
+    buildWorkspaceCacheDirName(targetRepo, manifest.manifestDir),
+  );
+  const manifestWorkDir = manifest.manifestDir
+    ? join(workspacePath, manifest.manifestDir)
+    : workspacePath;
   const hasValidGitRepo =
     existsSync(workspacePath) && existsSync(join(workspacePath, ".git"));
   let cacheHit = false;
@@ -279,13 +335,13 @@ export async function prepareRemediationWorkspace(
     // If a previous npm install aborted mid-extraction (e.g. JFrog 403 or timeout),
     // npm never wrote node_modules/.package-lock.json; purge the half-extracted tree
     // so subsequent incremental installs do not skip corrupted packages.
-    const nodeModulesDir = join(workspacePath, "node_modules");
+    const nodeModulesDir = join(manifestWorkDir, "node_modules");
     if (
       existsSync(nodeModulesDir) &&
       !existsSync(join(nodeModulesDir, ".package-lock.json"))
     ) {
       process.stderr.write(
-        `[workspace] removing incomplete node_modules in ${targetRepo} (missing .package-lock.json — likely interrupted install or 403 abort)\n`,
+        `[workspace] removing incomplete node_modules in ${targetRepo}${manifest.manifestDir ? ` (${manifest.manifestDir})` : ""} (missing .package-lock.json — likely interrupted install or 403 abort)\n`,
       );
       await rm(nodeModulesDir, { recursive: true, force: true });
     }
@@ -362,17 +418,18 @@ export async function prepareRemediationWorkspace(
   let rescueOutcome: AiRescueOutcome | undefined;
   let rescueCreditsSpent: number | undefined;
   let rescueHints: string | undefined;
-  const hasPackageJson = existsSync(join(workspacePath, "package.json"));
+  const hasPackageJson =
+    manifest.ecosystem === "npm" && existsSync(join(manifestWorkDir, "package.json"));
 
   if (installDeps && hasPackageJson) {
     process.stderr.write(
-      `[workspace] installing dependencies in ${targetRepo} (${cacheHit ? "incremental" : "fresh"})...\n`,
+      `[workspace] installing dependencies in ${targetRepo}${manifest.manifestDir ? ` (${manifest.manifestDir})` : ""} (${cacheHit ? "incremental" : "fresh"})...\n`,
     );
     const installStart = performance.now();
     const installRes = await exec(
       ["npm", "install", "--no-audit", "--no-fund"],
       {
-        cwd: workspacePath,
+        cwd: manifestWorkDir,
         timeoutMs: installTimeoutMs,
       },
     );
@@ -434,7 +491,16 @@ export async function prepareRemediationWorkspace(
     }
   }
 
-  const pkgInfo = await inspectPackageScripts(workspacePath);
+  const pkgInfo =
+    manifest.ecosystem === "go"
+      ? await inspectGoModule(manifestWorkDir)
+      : manifest.ecosystem === "npm"
+        ? await inspectPackageScripts(manifestWorkDir)
+        : {
+            packageName: null,
+            detectedScripts: [],
+            recommendedVerifyCommands: [],
+          };
 
   return {
     runId: input.runId,

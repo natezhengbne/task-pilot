@@ -132,16 +132,16 @@ describe("domain/remediation", () => {
   test("extracts direct parent dependency from lockfile paths and spotlights it in prompt", () => {
     const transitivePlan: RemediationPlan = {
       ...samplePlan,
-      targetRepo: "komatsu-mts/ux-core",
-      rootComponents: ["@komatsu-mts/ux-core"],
-      consumers: ["komatsu-mts/ux-embedded-operation-bar"],
+      targetRepo: "acme-org/shared-core",
+      rootComponents: ["@acme-org/shared-core"],
+      consumers: ["acme-org/web-app-bar"],
       packages: [
         {
           ...samplePlan.packages[0]!,
           paths: [
             [
-              "ux-embedded-operation-bar",
-              "@komatsu-mts/ux-core",
+              "web-app-bar",
+              "@acme-org/shared-core",
               "webpack-dev-server",
               "launch-editor",
               "shell-quote",
@@ -487,7 +487,7 @@ describe("domain/remediation", () => {
         {
           status: "UPSTREAM_PARENT_UPGRADED",
           impactScope: "PUBLISHED_RUNTIME",
-          repository: "komatsu-mts/ux-core",
+          repository: "acme-org/shared-core",
           vulnerablePackage: "js-cookie",
           advisories: ["CVE-AAAA", "CVE-BBBB"],
           changedFiles: ["package.json", "package-lock.json"],
@@ -511,7 +511,7 @@ describe("domain/remediation", () => {
     expect(parsed).not.toBeNull();
     expect(parsed?.status).toBe("UPSTREAM_PARENT_UPGRADED");
     expect(parsed?.impactScope).toBe("PUBLISHED_RUNTIME");
-    expect(parsed?.repository).toBe("komatsu-mts/ux-core");
+    expect(parsed?.repository).toBe("acme-org/shared-core");
     expect(parsed?.vulnerablePackage).toBe("js-cookie");
     expect(parsed?.advisories).toEqual(["CVE-AAAA", "CVE-BBBB"]);
     expect(parsed?.changedFiles).toEqual(["package.json", "package-lock.json"]);
@@ -529,7 +529,7 @@ describe("domain/remediation", () => {
     const skippedTestsRaw = `\`\`\`json\n${JSON.stringify({
       status: "UPSTREAM_PARENT_UPGRADED",
       impactScope: "PUBLISHED_RUNTIME",
-      repository: "komatsu-mts/ux-core",
+      repository: "acme-org/shared-core",
       vulnerablePackage: "js-cookie",
       changedFiles: ["package.json"],
       validation: {
@@ -546,7 +546,7 @@ describe("domain/remediation", () => {
     const registryBlockedRaw = `\`\`\`json\n${JSON.stringify({
       status: "REGISTRY_BLOCKED_UNRELATED",
       impactScope: "BUILD_OR_DEV",
-      repository: "komatsu-mts/ux-embedded-operation-bar",
+      repository: "acme-org/web-app-bar",
       vulnerablePackage: "shell-quote",
       changedFiles: [],
       validation: {
@@ -570,5 +570,142 @@ describe("domain/remediation", () => {
     ]);
 
     expect(parseStructuredRemediationOutput("Plain text without JSON")).toBeNull();
+  });
+
+  test("builds Go remediation prompt with go-remediation skill and subdirectory workingDirectory", () => {
+    const goPlan: RemediationPlan = {
+      dedupKey:
+        "remediate:acme-org/demo-monorepo:services/mock-api:golang.org/x/net@0.23.0",
+      targetRepo: "acme-org/demo-monorepo",
+      branch: "main",
+      ecosystem: "go",
+      manifestDir: "services/mock-api",
+      ownership: "consumer-repo",
+      maxSeverity: "HIGH",
+      packageCount: 1,
+      cveCount: 1,
+      findingCount: 1,
+      consumers: ["acme-org/demo-monorepo"],
+      rootComponents: [],
+      cves: ["CVE-2024-45338"],
+      cveDetails: [{ name: "CVE-2024-45338", severity: "HIGH" }],
+      findingIds: ["f-go-1"],
+      packages: [
+        {
+          component: "golang.org/x/net",
+          version: "0.23.0",
+          fixVersion: "0.33.0",
+          filePath: "/services/mock-api/go.mod",
+          ecosystem: "go",
+          severity: "HIGH",
+          upgradeKind: "minor",
+          strategy: "upgrade_direct",
+          attributionSource: "lockfile",
+          paths: [
+            [
+              "github.com/acme-org/demo-monorepo/services/mock-api",
+              "golang.org/x/net",
+            ],
+          ],
+          consumers: ["acme-org/demo-monorepo"],
+          rootComponents: [],
+          cves: ["CVE-2024-45338"],
+          cveDetails: [{ name: "CVE-2024-45338", severity: "HIGH" }],
+          findingIds: ["f-go-1"],
+          portalUrls: [
+            "https://app.wiz.io/explorer/vulnerability-findings#~(entity~(~'f-go-1))",
+          ],
+        },
+      ],
+    };
+
+    const prompt = buildCopilotRemediationPrompt(goPlan);
+    expect(prompt).toContain("- **Package Manager**: `go`");
+    expect(prompt).toContain("- **Manifest Path**: `/services/mock-api/go.mod`");
+    expect(prompt).toContain("- **Working Directory**: `services/mock-api`");
+    expect(prompt).toContain("# Go Module Vulnerability Remediation Skill");
+    expect(prompt).toContain("go get golang.org/x/net@v0.33.0");
+    expect(prompt).not.toContain("# NPM Vulnerability Remediation Skill");
+    expect(prompt).not.toContain("npm install --package-lock-only");
+
+    const prBody = buildDraftPrBody({
+      plan: goPlan,
+      baseBranch: "main",
+      remediationBranch: "fix/vuln-golang-org-x-net",
+    });
+    expect(prBody).toContain("- **Ecosystem / Manifest**: `go` (`/services/mock-api/go.mod`)");
+    expect(prBody).toContain("## Wiz References");
+    expect(prBody).toContain(
+      "[View finding in Wiz](https://app.wiz.io/explorer/vulnerability-findings#~(entity~(~'f-go-1)))",
+    );
+  });
+
+  test("verifyGoModContent validates go.mod upgrades and flags stale or missing go.mod", async () => {
+    const { verifyGoModContent } = await import("../../src/services/remediation/verify.ts");
+    const goPlan: RemediationPlan = {
+      dedupKey:
+        "remediate:acme-org/demo-monorepo:services/mock-api:golang.org/x/net@0.23.0",
+      targetRepo: "acme-org/demo-monorepo",
+      branch: "main",
+      ecosystem: "go",
+      manifestDir: "services/mock-api",
+      ownership: "consumer-repo",
+      maxSeverity: "HIGH",
+      packageCount: 1,
+      cveCount: 1,
+      findingCount: 1,
+      consumers: ["acme-org/demo-monorepo"],
+      rootComponents: [],
+      cves: ["CVE-2024-45338"],
+      cveDetails: [{ name: "CVE-2024-45338", severity: "HIGH" }],
+      findingIds: ["f-go-1"],
+      packages: [
+        {
+          component: "golang.org/x/net",
+          version: "0.23.0",
+          fixVersion: "0.33.0",
+          filePath: "/services/mock-api/go.mod",
+          ecosystem: "go",
+          severity: "HIGH",
+          upgradeKind: "minor",
+          strategy: "upgrade_direct",
+          attributionSource: "lockfile",
+          paths: [],
+          consumers: ["acme-org/demo-monorepo"],
+          rootComponents: [],
+          cves: ["CVE-2024-45338"],
+          cveDetails: [{ name: "CVE-2024-45338", severity: "HIGH" }],
+          findingIds: ["f-go-1"],
+        },
+      ],
+    };
+
+    const fixedGoMod =
+      "module example.com/mock\n\ngo 1.22\n\nrequire golang.org/x/net v0.33.0\n";
+    expect(verifyGoModContent(fixedGoMod, goPlan)[0]?.satisfied).toBe(true);
+
+    const staleGoMod =
+      "module example.com/mock\n\ngo 1.22\n\nrequire golang.org/x/net v0.23.0\n";
+    expect(verifyGoModContent(staleGoMod, goPlan)[0]?.status).toBe("failed");
+
+    expect(verifyGoModContent(null, goPlan)[0]?.status).toBe("unverifiable");
+  });
+
+  test("buildWorkspaceCacheDirName keeps root repos unchanged and flattens subdirectory manifests", async () => {
+    const { buildWorkspaceCacheDirName } = await import(
+      "../../src/services/remediation/workspace.ts"
+    );
+    expect(buildWorkspaceCacheDirName("acme-org/demo-monorepo", "")).toBe(
+      "acme-org__demo-monorepo",
+    );
+    expect(buildWorkspaceCacheDirName("acme-org/demo-monorepo")).toBe(
+      "acme-org__demo-monorepo",
+    );
+    expect(
+      buildWorkspaceCacheDirName(
+        "acme-org/demo-monorepo",
+        "services/mock-api",
+      ),
+    ).toBe("acme-org__demo-monorepo__services__mock-api");
   });
 });
