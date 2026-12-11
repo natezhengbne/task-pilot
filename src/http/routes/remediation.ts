@@ -26,6 +26,7 @@ import {
   type VerifyRemediationInput,
 } from "../../services/remediation/verify.ts";
 import {
+  ensureCleanWorkspaceBranch,
   prepareRemediationWorkspace,
   prepareRemediationWorkspacesBatch,
   type CommandRunner,
@@ -994,6 +995,8 @@ export function createRemediationRoute(
     const releaseActivity = runsStore?.trackRunActivity(runId);
     const abortScope = createAbortScope(runId, c.req.raw.signal);
 
+    let activePlan: RemediationPlan = workspace.plan;
+
     const executeSingleWorkspace = async (
       ws: StoredWorkspace,
       opts: {
@@ -1003,6 +1006,7 @@ export function createRemediationRoute(
         upstreamContext?: UpstreamTriageContext | null;
       },
     ): Promise<Record<string, unknown>[]> => {
+      activePlan = ws.plan;
       let attempt = 1;
       let creditsUsed = ws.rescueCreditsSpent ?? 0;
       let previousError: string | null = null;
@@ -1023,6 +1027,13 @@ export function createRemediationRoute(
         .join("\n\n");
 
       while (true) {
+        abortScope.throwIfCancelled();
+        await ensureCleanWorkspaceBranch(
+          ws.workspacePath,
+          ws.remediationBranch,
+          ws.baseBranch,
+          abortScope.exec,
+        );
         abortScope.throwIfCancelled();
         const patchStartMs = performance.now();
         runsStore?.updateRepo(runId, ws.plan.targetRepo, {
@@ -1393,6 +1404,11 @@ export function createRemediationRoute(
           409,
         );
       }
+      const message = err instanceof Error ? err.message : String(err);
+      runsStore?.markRepoFailed(runId, formatPlanTrackingKey(activePlan), {
+        reason: message,
+        autoFinalize: false,
+      });
       throw err;
     } finally {
       abortScope.cleanup();

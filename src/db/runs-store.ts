@@ -1071,10 +1071,15 @@ export class RunsStore {
       this.ensureRun(runId, { currentStage: "finalize" });
 
       if (opts.cancelIncomplete || opts.status === "cancelled") {
+        const trimmedError = opts.error?.trim();
+        const trimmedMessage = opts.message?.trim();
         const reason =
-          opts.error?.trim() ||
-          opts.message?.trim() ||
-          "Run stopped before repository finished";
+          trimmedError ||
+          (opts.status === "cancelled" && trimmedMessage
+            ? trimmedMessage
+            : trimmedMessage
+              ? `Run finalized before repository completed (${trimmedMessage})`
+              : "Run stopped before repository finished");
         this.db
           .query(
             `UPDATE run_repos

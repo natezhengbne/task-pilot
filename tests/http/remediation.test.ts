@@ -2,9 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { RunsStore } from "../../src/db/runs-store.ts";
 import type { RemediationPlan } from "../../src/domain/remediation-plan.ts";
 import { createApp } from "../../src/http/app.ts";
-import type { CommandRunner } from "../../src/services/remediation/workspace.ts";
+import {
+  ensureCleanWorkspaceBranch,
+  type CommandRunner,
+} from "../../src/services/remediation/workspace.ts";
 import { runCommand } from "../../src/shared/exec.ts";
 
 const samplePlan: RemediationPlan = {
@@ -1574,6 +1578,347 @@ describe("http/remediation", () => {
       expect(rescuePromptSeen).toContain("max **10 credits**");
       expect(rescuePromptSeen).toContain("mmscore: not found");
     } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("POST /api/remediation/verify never passes when copilotStatus is ENVIRONMENT_BLOCKED even with stale git changes", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "task-pilot-verify-blocked-dirty-"));
+    try {
+      await Bun.write(
+        join(tempDir, "package.json"),
+        JSON.stringify({
+          name: "consumer-app",
+          scripts: { build: "echo ok", test: "echo ok" },
+        }),
+      );
+      await Bun.write(
+        join(tempDir, "package-lock.json"),
+        JSON.stringify({
+          name: "consumer-app",
+          lockfileVersion: 3,
+          packages: {
+            "": { name: "consumer-app", version: "1.0.0" },
+            "node_modules/ws": { version: "7.5.14" },
+          },
+        }),
+      );
+
+      let buildCalls = 0;
+      const app = createApp({
+        exec: async (cmd) => {
+          if (cmd[0] === "git" && cmd[1] === "status") {
+            return {
+              exitCode: 0,
+              stdout: " M package-lock.json\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd.join(" ").includes("npm run build")) {
+            buildCalls += 1;
+          }
+          return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+        },
+        enableLogging: false,
+      });
+
+      const consumerPlan: RemediationPlan = {
+        ...samplePlan,
+        dedupKey: "remediate:acme-org/consumer-app:ws@7.5.11",
+        targetRepo: "acme-org/consumer-app",
+        ownership: "consumer-repo",
+        consumers: ["acme-org/consumer-app"],
+        rootComponents: [],
+        packages: [
+          {
+            ...samplePlan.packages[0]!,
+            component: "ws",
+            version: "7.5.11",
+            fixVersion: "7.5.14",
+            consumers: ["acme-org/consumer-app"],
+            rootComponents: [],
+          },
+        ],
+      };
+
+      const res = await app.request("/api/remediation/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId: "test-verify-blocked-dirty",
+          workspacePath: tempDir,
+          plan: consumerPlan,
+          copilotStructuredOutput: {
+            status: "ENVIRONMENT_BLOCKED",
+            impactScope: "UNKNOWN",
+            repository: "acme-org/consumer-app",
+            vulnerablePackage: "ws",
+            advisories: ["CVE-2026-140009"],
+            changedFiles: [],
+            prReady: false,
+            reason:
+              "The worktree has pre-existing uncommitted changes to package-lock.json; remediation was stopped to preserve them.",
+          },
+          persist: false,
+        }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        passed: boolean;
+        copilotStatus: string;
+        nextAction: string;
+        failureSummary: string | null;
+      };
+      expect(body.passed).toBe(false);
+      expect(body.copilotStatus).toBe("ENVIRONMENT_BLOCKED");
+      expect(body.nextAction).toBe("stop_blocked");
+      expect(body.failureSummary).toContain("[ENVIRONMENT_BLOCKED]");
+      expect(buildCalls).toBe(0);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("POST /api/remediation/pr switches to remediationBranch before committing when HEAD is on another branch", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "task-pilot-pr-branch-switch-"));
+    try {
+      const gitCommands: string[] = [];
+      const app = createApp({
+        exec: async (cmd) => {
+          if (cmd[0] === "git") {
+            gitCommands.push(cmd.join(" "));
+          }
+          if (cmd[0] === "git" && cmd[1] === "rev-parse" && cmd[2] === "--abbrev-ref") {
+            return {
+              exitCode: 0,
+              stdout: "fix/vuln-batch-5pkgs-stale\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "git" && cmd[1] === "status") {
+            return {
+              exitCode: 0,
+              stdout: " M package-lock.json\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "git" && cmd[1] === "rev-parse" && cmd[2] === "HEAD") {
+            return {
+              exitCode: 0,
+              stdout: "abc1234\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
+            return { exitCode: 0, stdout: "[]", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "create") {
+            return {
+              exitCode: 0,
+              stdout: "https://github.com/acme-org/shared-utils/pull/99\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+        },
+        enableLogging: false,
+      });
+
+      const res = await app.request("/api/remediation/pr", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId: "test-pr-branch-switch",
+          workspacePath: tempDir,
+          plan: samplePlan,
+          remediationBranch: "fix/vuln-ws-7-5-14-5156d92a",
+          persist: false,
+        }),
+      });
+      expect(res.status).toBe(200);
+      const checkoutIdx = gitCommands.findIndex((c) =>
+        c.includes("git checkout fix/vuln-ws-7-5-14-5156d92a"),
+      );
+      const addIdx = gitCommands.findIndex((c) => c.startsWith("git add"));
+      expect(checkoutIdx).toBeGreaterThanOrEqual(0);
+      expect(addIdx).toBeGreaterThan(checkoutIdx);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("ensureCleanWorkspaceBranch resets dirty worktree and checks out target remediationBranch", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "task-pilot-clean-branch-"));
+    try {
+      await mkdir(join(tempDir, ".git"), { recursive: true });
+      const gitCommands: string[] = [];
+      const res = await ensureCleanWorkspaceBranch(
+        tempDir,
+        "fix/vuln-ws-7-5-14-5156d92a",
+        "main",
+        async (cmd) => {
+          gitCommands.push(cmd.join(" "));
+          if (cmd[1] === "rev-parse") {
+            return {
+              exitCode: 0,
+              stdout: "fix/vuln-batch-5pkgs-stale\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[1] === "status") {
+            return {
+              exitCode: 0,
+              stdout: " M package-lock.json\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+        },
+      );
+      expect(res.resetPerformed).toBe(true);
+      expect(res.previousBranch).toBe("fix/vuln-batch-5pkgs-stale");
+      expect(gitCommands).toContain("git reset --hard");
+      expect(gitCommands).toContain("git clean -fd -e node_modules");
+      expect(gitCommands).toContain(
+        "git checkout -B fix/vuln-ws-7-5-14-5156d92a origin/main",
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("POST /api/remediation/run-repo records real PR error in runsStore so finalize does not overwrite it with Dagu workflow finished", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "task-pilot-run-repo-pr-err-"));
+    const runsStore = new RunsStore(":memory:");
+    try {
+      await Bun.write(
+        join(tempDir, "package.json"),
+        JSON.stringify({ name: "consumer-app", scripts: {} }),
+      );
+      await Bun.write(
+        join(tempDir, "package-lock.json"),
+        JSON.stringify({
+          name: "consumer-app",
+          lockfileVersion: 3,
+          packages: {
+            "": { name: "consumer-app", version: "1.0.0" },
+            "node_modules/ws": { version: "7.5.14" },
+          },
+        }),
+      );
+
+      const consumerPlan: RemediationPlan = {
+        ...samplePlan,
+        dedupKey: "remediate:acme-org/consumer-app:ws@7.5.11",
+        targetRepo: "acme-org/consumer-app",
+        ownership: "consumer-repo",
+        consumers: ["acme-org/consumer-app"],
+        rootComponents: [],
+        packages: [
+          {
+            ...samplePlan.packages[0]!,
+            component: "ws",
+            version: "7.5.11",
+            fixVersion: "7.5.14",
+            consumers: ["acme-org/consumer-app"],
+            rootComponents: [],
+          },
+        ],
+      };
+
+      const workspace = {
+        runId: "dagu-test-pr-err",
+        targetRepo: consumerPlan.targetRepo,
+        baseBranch: "main",
+        remediationBranch: "fix/vuln-ws-7-5-14-5156d92a",
+        workspacePath: tempDir,
+        cacheHit: true,
+        depsInstalled: true,
+        installDurationMs: 0,
+        packageName: "consumer-app",
+        detectedScripts: [],
+        recommendedVerifyCommands: [],
+        plan: consumerPlan,
+      };
+
+      const app = createApp({
+        runsStore,
+        exec: async (cmd) => {
+          if (cmd[0] === "copilot") {
+            return {
+              exitCode: 0,
+              stdout:
+                'Updated ws.\n```json\n{"status":"LOCKFILE_REFRESHED","impactScope":"CONSUMER_ONLY","repository":"acme-org/consumer-app","vulnerablePackage":"ws","advisories":["CVE-2026-140009"],"changedFiles":["package-lock.json"],"prReady":true}\n```\n',
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "git" && cmd[1] === "status") {
+            return {
+              exitCode: 0,
+              stdout: " M package-lock.json\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
+            return { exitCode: 0, stdout: "[]", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "create") {
+            return {
+              exitCode: 1,
+              stdout: "",
+              stderr:
+                "pull request create failed: GraphQL: No commits between main and fix/vuln-ws-7-5-14-5156d92a",
+              timedOut: false,
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+        },
+        enableLogging: false,
+      });
+
+      const res = await app.request("/api/remediation/run-repo", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId: "dagu-test-pr-err",
+          workspace,
+          dryRun: false,
+          persist: false,
+        }),
+      });
+      expect(res.status).toBe(500);
+
+      // Simulate Dagu's finalize_run step running with cancelIncomplete: true
+      const finRes = await app.request("/api/remediation/finalize", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId: "dagu-test-pr-err",
+          cancelIncomplete: true,
+          message: "Dagu workflow finished",
+        }),
+      });
+      expect(finRes.status).toBe(200);
+
+      const snapshot = runsStore.getRunSnapshot("dagu-test-pr-err");
+      const repoRow = snapshot?.repos.find(
+        (r) => r.targetRepo === "acme-org/consumer-app",
+      );
+      expect(repoRow?.status).toBe("failed");
+      expect(repoRow?.lastError).toContain("No commits between main");
+      expect(repoRow?.lastError).not.toBe("Dagu workflow finished");
+      expect(snapshot?.run.status).toBe("failed");
+    } finally {
+      runsStore.close();
       await rm(tempDir, { recursive: true, force: true });
     }
   });

@@ -592,3 +592,87 @@ export async function prepareRemediationWorkspacesBatch(
     workspaces,
   };
 }
+
+/**
+ * Ensures an existing cached git workspace is clean and checked out on `remediationBranch`
+ * (branched from `origin/<baseBranch>` when available). No-ops safely when `workspacePath`
+ * is not a git worktree (e.g. plain temp directories in unit tests).
+ */
+export async function ensureCleanWorkspaceBranch(
+  workspacePath: string,
+  remediationBranch: string,
+  baseBranch: string,
+  exec: CommandRunner = runCommand,
+): Promise<{ resetPerformed: boolean; previousBranch: string | null }> {
+  if (!existsSync(workspacePath) || !existsSync(join(workspacePath, ".git"))) {
+    return { resetPerformed: false, previousBranch: null };
+  }
+
+  const branchRes = await exec(["git", "rev-parse", "--abbrev-ref", "HEAD"], {
+    cwd: workspacePath,
+    timeoutMs: 15_000,
+  });
+  const previousBranch =
+    branchRes.exitCode === 0 && !branchRes.timedOut
+      ? branchRes.stdout.trim() || null
+      : null;
+
+  const gitChanges = await getWorkspaceGitChanges(workspacePath, exec);
+  const wrongBranch =
+    Boolean(remediationBranch) &&
+    previousBranch !== null &&
+    previousBranch !== remediationBranch;
+
+  if (!gitChanges.hasChanges && !wrongBranch) {
+    return { resetPerformed: false, previousBranch };
+  }
+
+  process.stderr.write(
+    `[workspace] resetting workspace ${workspacePath} before remediation (branch=${previousBranch ?? "unknown"} -> ${remediationBranch}, dirty=${gitChanges.hasChanges})\n`,
+  );
+
+  const resetRes = await exec(["git", "reset", "--hard"], {
+    cwd: workspacePath,
+    timeoutMs: 30_000,
+  });
+  if (resetRes.exitCode !== 0 || resetRes.timedOut) {
+    throw new Error(
+      `Failed to reset workspace ${workspacePath}: ${(resetRes.stderr || resetRes.stdout).trim()}`,
+    );
+  }
+
+  const cleanRes = await exec(["git", "clean", "-fd", "-e", "node_modules"], {
+    cwd: workspacePath,
+    timeoutMs: 30_000,
+  });
+  if (cleanRes.exitCode !== 0 || cleanRes.timedOut) {
+    throw new Error(
+      `Failed to clean workspace ${workspacePath}: ${(cleanRes.stderr || cleanRes.stdout).trim()}`,
+    );
+  }
+
+  if (remediationBranch) {
+    const baseRef = baseBranch?.trim() ? `origin/${baseBranch.trim()}` : "";
+    let checkoutRes = baseRef
+      ? await exec(["git", "checkout", "-B", remediationBranch, baseRef], {
+          cwd: workspacePath,
+          timeoutMs: 30_000,
+        })
+      : { exitCode: 1, stdout: "", stderr: "", timedOut: false };
+
+    if (checkoutRes.exitCode !== 0 || checkoutRes.timedOut) {
+      checkoutRes = await exec(["git", "checkout", "-B", remediationBranch], {
+        cwd: workspacePath,
+        timeoutMs: 30_000,
+      });
+    }
+
+    if (checkoutRes.exitCode !== 0 || checkoutRes.timedOut) {
+      throw new Error(
+        `Failed to checkout branch ${remediationBranch} in ${workspacePath}: ${(checkoutRes.stderr || checkoutRes.stdout).trim()}`,
+      );
+    }
+  }
+
+  return { resetPerformed: true, previousBranch };
+}

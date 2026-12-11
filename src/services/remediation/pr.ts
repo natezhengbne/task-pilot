@@ -140,6 +140,34 @@ export async function createRemediationDraftPr(
       throw new Error(`Workspace path does not exist: ${input.workspacePath}`);
     }
 
+    // Ensure commits always land on the target remediationBranch rather than a
+    // stale branch left over by another plan sharing the workspace directory.
+    const headBranchRes = await exec(["git", "rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd: input.workspacePath,
+      timeoutMs: 15_000,
+    });
+    const currentBranch =
+      headBranchRes.exitCode === 0 && !headBranchRes.timedOut
+        ? headBranchRes.stdout.trim()
+        : "";
+    if (currentBranch && currentBranch !== remediationBranch) {
+      let switchRes = await exec(["git", "checkout", remediationBranch], {
+        cwd: input.workspacePath,
+        timeoutMs: 30_000,
+      });
+      if (switchRes.exitCode !== 0 || switchRes.timedOut) {
+        switchRes = await exec(["git", "checkout", "-b", remediationBranch], {
+          cwd: input.workspacePath,
+          timeoutMs: 30_000,
+        });
+      }
+      if (switchRes.exitCode !== 0 || switchRes.timedOut) {
+        throw new Error(
+          `Workspace is on branch "${currentBranch}", expected "${remediationBranch}", and git checkout failed: ${(switchRes.stderr || switchRes.stdout).trim()}`,
+        );
+      }
+    }
+
     const gitChanges = await getWorkspaceGitChanges(input.workspacePath, exec);
     if (gitChanges.hasChanges) {
       const addRes = await exec(["git", "add", "-A"], {

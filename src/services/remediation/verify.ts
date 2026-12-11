@@ -477,6 +477,16 @@ export async function verifyRemediationWorkspace(
   const gitChanges = await getWorkspaceGitChanges(input.workspacePath, exec);
   const failures: string[] = [];
 
+  const isCopilotBlockedAbort =
+    copilotStatus !== null && CLEAN_ABORT_SKIP_COMMANDS_STATUSES.has(copilotStatus);
+  if (isCopilotBlockedAbort) {
+    failures.push(
+      copilotReason
+        ? `[${copilotStatus}] ${copilotReason}`
+        : `[${copilotStatus}] Copilot reported a non-remediable status.`,
+    );
+  }
+
   if (requireChanges && !gitChanges.hasChanges) {
     failures.push("No git file changes were detected in the workspace after patch.");
   }
@@ -559,15 +569,12 @@ export async function verifyRemediationWorkspace(
     }
   }
 
-  const shouldShortCircuitCommands =
-    !gitChanges.hasChanges &&
-    copilotStatus !== null &&
-    CLEAN_ABORT_SKIP_COMMANDS_STATUSES.has(copilotStatus);
+  const shouldShortCircuitCommands = isCopilotBlockedAbort;
 
   const commandResults: RemediationCommandResult[] = [];
   if (shouldShortCircuitCommands) {
     process.stderr.write(
-      `[verify] skipping repository commands for ${input.plan.targetRepo} (no git changes; copilotStatus=${copilotStatus})\n`,
+      `[verify] skipping repository commands for ${input.plan.targetRepo} (copilotStatus=${copilotStatus}, hasGitChanges=${gitChanges.hasChanges})\n`,
     );
   } else {
     const pkgInfo =
@@ -638,7 +645,7 @@ export async function verifyRemediationWorkspace(
   let fallbackToConsumers = false;
   let fallbackReason: string | null = null;
   if (!passed && hasConsumers) {
-    if (!gitChanges.hasChanges) {
+    if (!gitChanges.hasChanges || isCopilotBlockedAbort) {
       fallbackToConsumers = true;
       if (copilotStatus === "RANGE_ALREADY_SATISFIED") {
         fallbackReason =
@@ -673,7 +680,6 @@ export async function verifyRemediationWorkspace(
   const isTerminalBlocked =
     !passed &&
     !fallbackToConsumers &&
-    !gitChanges.hasChanges &&
     copilotStatus !== null &&
     STOP_BLOCKED_STATUSES.has(copilotStatus);
 
@@ -703,7 +709,8 @@ export async function verifyRemediationWorkspace(
           copilotStatus === "ENVIRONMENT_BLOCKED" ||
           copilotStatus === "MANUAL_REVIEW_REQUIRED" ||
           copilotStatus === "VALIDATION_FAILED") &&
-        reasonText
+        reasonText &&
+        !failures.some((f) => f.startsWith(`[${copilotStatus}]`))
       ) {
         failures.unshift(
           blockedList
