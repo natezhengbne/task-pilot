@@ -1036,7 +1036,7 @@ export function createRemediationRoute(
           : policy403 === "forbidden" || policy403 === "escalate_on_retry"
             ? false
             : undefined;
-      let verifyRescueUsed = false;
+      let prRescueUsed = false;
       const mergedExtraInstructions = [
         opts.extraInstructions?.trim(),
         ws.rescueHints?.trim()
@@ -1153,29 +1153,25 @@ export function createRemediationRoute(
 
         let currentCredits = patch.creditsUsed || creditsUsed;
 
-        // Bounded AI Verify Rescue: when lockfile is satisfied and git changes exist,
-        // but a build/test command failed, run a focused rescue hook (capped at
-        // rescueCreditBudget & remaining repo budget) and re-run deterministic verify.
+        // Bounded AI Verify Rescue: whenever verification fails with a recoverable
+        // `retry_patch` outcome (build/test/all-checks failure, partial lockfile
+        // resolution, or downstream check failure), let AI Rescue inspect the exact
+        // failure and repair the workspace in-place before burning a full retry.
         const canRunVerifyRescue =
           enableAiRescue &&
           !verify.passed &&
           !isFallback &&
-          !verifyRescueUsed &&
           verify.nextAction === "retry_patch" &&
-          verify.hasGitChanges &&
-          verify.lockfilePassed &&
-          verify.commands.some((cmd) => !cmd.passed) &&
           currentCredits < creditBudget;
 
         if (canRunVerifyRescue) {
           abortScope.throwIfCancelled();
-          verifyRescueUsed = true;
           runsStore?.recordEvent(runId, {
             scope: formatPlanTrackingKey(ws.plan),
             stepId: "verify",
             status: "info",
             attempt,
-            message: `[AI Rescue] Verification command failed; launching bounded verify rescue (limit ${Math.min(rescueCreditBudget, Math.max(0, creditBudget - currentCredits))} cr)`,
+            message: `[AI Rescue] Verification failed; launching bounded verify rescue (limit ${Math.min(rescueCreditBudget, Math.max(0, creditBudget - currentCredits))} cr)`,
           });
           const rescue = await runAiRescueHook(
             {
@@ -1281,17 +1277,21 @@ export function createRemediationRoute(
               throw prErr;
             }
             const prErrMsg = prErr instanceof Error ? prErr.message : String(prErr);
+            const isLocalGitHookFailure =
+              prErrMsg.startsWith("git commit failed:") ||
+              prErrMsg.startsWith("git add failed:") ||
+              /husky|pre-commit|lint-staged/i.test(prErrMsg);
             const canRescueCommitHook =
               enableAiRescue &&
-              !verifyRescueUsed &&
-              prErrMsg.startsWith("git commit failed:") &&
+              !prRescueUsed &&
+              isLocalGitHookFailure &&
               currentCredits < creditBudget;
             if (!canRescueCommitHook) {
               throw prErr;
             }
 
             abortScope.throwIfCancelled();
-            verifyRescueUsed = true;
+            prRescueUsed = true;
             runsStore?.recordEvent(runId, {
               scope: formatPlanTrackingKey(ws.plan),
               stepId: "pr",
