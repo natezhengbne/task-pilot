@@ -3,12 +3,16 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RunsStore } from "../../src/db/runs-store.ts";
-import type { RemediationPlan } from "../../src/domain/remediation-plan.ts";
+import {
+  mergeRemediationPlans,
+  type RemediationPlan,
+} from "../../src/domain/remediation-plan.ts";
 import { createApp } from "../../src/http/app.ts";
 import {
   ensureCleanWorkspaceBranch,
   type CommandRunner,
 } from "../../src/services/remediation/workspace.ts";
+import { saveRunArtifact } from "../../src/shared/runs.ts";
 import { runCommand } from "../../src/shared/exec.ts";
 
 const samplePlan: RemediationPlan = {
@@ -1920,6 +1924,283 @@ describe("http/remediation", () => {
     } finally {
       runsStore.close();
       await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("mergeRemediationPlans combines consumer fallback into queued consumer plan and /run-repo opens a single PR", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "task-pilot-merge-fallback-"));
+    const libDir = join(tempDir, "shared-core");
+    const appDir = join(tempDir, "consumer-app");
+    const runId = `test-merge-fallback-${Date.now()}`;
+    const runsStore = new RunsStore(":memory:");
+    try {
+      await mkdir(libDir, { recursive: true });
+      await mkdir(appDir, { recursive: true });
+      await Bun.write(
+        join(libDir, "package.json"),
+        JSON.stringify({ name: "@acme-org/shared-core", version: "1.0.0" }),
+      );
+      await Bun.write(
+        join(libDir, "package-lock.json"),
+        JSON.stringify({
+          name: "@acme-org/shared-core",
+          lockfileVersion: 3,
+          packages: {
+            "": { name: "@acme-org/shared-core", version: "1.0.0" },
+            "node_modules/tar": { version: "7.5.22" },
+            "node_modules/ws": { version: "8.21.3" },
+          },
+        }),
+      );
+      await Bun.write(
+        join(appDir, "package.json"),
+        JSON.stringify({ name: "consumer-app", version: "1.0.0", scripts: {} }),
+      );
+      await Bun.write(
+        join(appDir, "package-lock.json"),
+        JSON.stringify({
+          name: "consumer-app",
+          lockfileVersion: 3,
+          packages: {
+            "": { name: "consumer-app", version: "1.0.0" },
+            "node_modules/tar": { version: "8.1.5" },
+            "node_modules/ws": { version: "8.23.1" },
+          },
+        }),
+      );
+
+      const libPlan: RemediationPlan = {
+        dedupKey: "remediate:acme-org/shared-core:main:batch-lib",
+        targetRepo: "acme-org/shared-core",
+        branch: "main",
+        ownership: "owned-library",
+        maxSeverity: "HIGH",
+        packageCount: 2,
+        cveCount: 2,
+        findingCount: 2,
+        consumers: ["acme-org/consumer-app"],
+        rootComponents: ["@acme-org/shared-core"],
+        packages: [
+          {
+            component: "tar",
+            version: "7.5.22",
+            fixVersion: "8.0.2",
+            filePath: "/package-lock.json",
+            severity: "HIGH",
+            upgradeKind: "major",
+            strategy: "upgrade_upstream",
+            attributionSource: "lockfile",
+            paths: [["consumer-app", "@acme-org/shared-core", "tar"]],
+            consumers: ["acme-org/consumer-app"],
+            rootComponents: ["@acme-org/shared-core"],
+            cves: ["CVE-2026-140240"],
+            cveDetails: [{ name: "CVE-2026-140240", severity: "HIGH" }],
+            findingIds: ["f-tar"],
+          },
+          {
+            component: "ws",
+            version: "8.21.3",
+            fixVersion: "8.23.0",
+            filePath: "/package-lock.json",
+            severity: "HIGH",
+            upgradeKind: "minor",
+            strategy: "upgrade_upstream",
+            attributionSource: "lockfile",
+            paths: [["consumer-app", "@acme-org/shared-core", "ws"]],
+            consumers: ["acme-org/consumer-app"],
+            rootComponents: ["@acme-org/shared-core"],
+            cves: ["CVE-2026-140009"],
+            cveDetails: [{ name: "CVE-2026-140009", severity: "HIGH" }],
+            findingIds: ["f-ws-8"],
+          },
+        ],
+        cves: ["CVE-2026-140009", "CVE-2026-140240"],
+        cveDetails: [
+          { name: "CVE-2026-140009", severity: "HIGH" },
+          { name: "CVE-2026-140240", severity: "HIGH" },
+        ],
+        findingIds: ["f-tar", "f-ws-8"],
+      };
+
+      const consumerPlan: RemediationPlan = {
+        dedupKey: "remediate:acme-org/consumer-app:ws@7.5.11",
+        targetRepo: "acme-org/consumer-app",
+        branch: "main",
+        ownership: "consumer-repo",
+        maxSeverity: "HIGH",
+        packageCount: 1,
+        cveCount: 1,
+        findingCount: 1,
+        consumers: ["acme-org/consumer-app"],
+        rootComponents: [],
+        packages: [
+          {
+            component: "ws",
+            version: "7.5.11",
+            fixVersion: "7.5.14",
+            filePath: "/package-lock.json",
+            severity: "HIGH",
+            upgradeKind: "patch",
+            strategy: "upgrade_direct",
+            attributionSource: "consumer-fallback",
+            paths: [["consumer-app", "@microsoft/signalr", "ws"]],
+            consumers: ["acme-org/consumer-app"],
+            rootComponents: [],
+            cves: ["CVE-2026-140009"],
+            cveDetails: [{ name: "CVE-2026-140009", severity: "HIGH" }],
+            findingIds: ["f-ws-7"],
+          },
+        ],
+        cves: ["CVE-2026-140009"],
+        cveDetails: [{ name: "CVE-2026-140009", severity: "HIGH" }],
+        findingIds: ["f-ws-7"],
+      };
+
+      // Unit check mergeRemediationPlans directly
+      const mergedCheck = mergeRemediationPlans(consumerPlan, libPlan);
+      expect(mergedCheck.packageCount).toBe(2);
+      expect(mergedCheck.findingCount).toBe(3);
+      const mergedWs = mergedCheck.packages.find((p) => p.component === "ws");
+      expect(mergedWs?.fixVersion).toBe("8.23.0");
+      expect(mergedWs?.paths.length).toBe(2);
+
+      // Persist workspaces.json with both repos queued (owned-library first, consumer second)
+      await saveRunArtifact(
+        runId,
+        "workspaces.json",
+        JSON.stringify(
+          {
+            runId,
+            preparedCount: 2,
+            cacheHits: 0,
+            workspaces: [
+              {
+                runId,
+                targetRepo: libPlan.targetRepo,
+                baseBranch: "main",
+                remediationBranch: "fix/vuln-batch-2pkgs-lib",
+                workspacePath: libDir,
+                cacheHit: false,
+                depsInstalled: true,
+                installDurationMs: 0,
+                packageName: "@acme-org/shared-core",
+                detectedScripts: [],
+                recommendedVerifyCommands: [],
+                plan: libPlan,
+              },
+              {
+                runId,
+                targetRepo: consumerPlan.targetRepo,
+                baseBranch: "main",
+                remediationBranch: "fix/vuln-ws-7-5-14-direct",
+                workspacePath: appDir,
+                cacheHit: false,
+                depsInstalled: true,
+                installDurationMs: 0,
+                packageName: "consumer-app",
+                detectedScripts: [],
+                recommendedVerifyCommands: [],
+                plan: consumerPlan,
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+      );
+
+      let prCreateCalls = 0;
+      let consumerPromptSeen = "";
+      const app = createApp({
+        runsStore,
+        exec: async (cmd, opts) => {
+          if (cmd[0] === "copilot") {
+            const promptArg = cmd[cmd.indexOf("-p") + 1] ?? "";
+            if (opts?.cwd === libDir) {
+              return {
+                exitCode: 0,
+                stdout:
+                  'No upstream fix.\n```json\n{"status":"NO_UPSTREAM_FIX_AVAILABLE","impactScope":"PUBLISHED_RUNTIME","repository":"acme-org/shared-core","vulnerablePackage":"tar, ws","advisories":["CVE-2026-140240","CVE-2026-140009"],"changedFiles":[],"prReady":false,"reason":"No compatible parent release for tar 8."}\n```\n',
+                stderr: "",
+                timedOut: false,
+              };
+            }
+            consumerPromptSeen = promptArg;
+            return {
+              exitCode: 0,
+              stdout:
+                'Applied overrides.\n```json\n{"status":"OVERRIDES_APPLIED","impactScope":"BUILD_OR_DEV","repository":"acme-org/consumer-app","vulnerablePackage":"tar, ws","advisories":["CVE-2026-140240","CVE-2026-140009"],"changedFiles":["package.json","package-lock.json","DEPENDENCIES_OVERRIDES.md"],"prReady":true}\n```\n',
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "git" && cmd[1] === "status") {
+            return {
+              exitCode: 0,
+              stdout: opts?.cwd === appDir ? " M package.json\n M package-lock.json\n?? DEPENDENCIES_OVERRIDES.md\n" : "",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
+            return { exitCode: 0, stdout: "[]", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "create") {
+            prCreateCalls += 1;
+            return {
+              exitCode: 0,
+              stdout: "https://github.com/acme-org/consumer-app/pull/101\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+        },
+        enableLogging: false,
+      });
+
+      // Step 1: Run upstream owned-library -> defers & merges into queued consumer plan
+      const res1 = await app.request("/api/remediation/run-repo", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId,
+          targetRepo: "acme-org/shared-core",
+          dryRun: false,
+          persist: true,
+        }),
+      });
+      expect(res1.status).toBe(200);
+      const body1 = (await res1.json()) as {
+        ok: boolean;
+        results: Array<{ status: string; targetRepo: string; packageCount: number }>;
+      };
+      expect(body1.ok).toBe(true);
+      expect(body1.results[0]?.status).toBe("deferred_to_consumer");
+      expect(body1.results[0]?.targetRepo).toBe("acme-org/consumer-app");
+      expect(body1.results[0]?.packageCount).toBe(2);
+      expect(prCreateCalls).toBe(0);
+
+      // Step 2: Run queued consumer-app -> executes merged plan once and creates 1 single PR
+      const res2 = await app.request("/api/remediation/run-repo", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId,
+          targetRepo: "acme-org/consumer-app",
+          dryRun: false,
+          persist: true,
+        }),
+      });
+      expect(res2.status).toBe(200);
+      expect(prCreateCalls).toBe(1);
+      expect(consumerPromptSeen).toContain("tar");
+      expect(consumerPromptSeen).toContain("ws");
+      expect(consumerPromptSeen).toContain("acme-org/shared-core");
+    } finally {
+      runsStore.close();
+      await rm(tempDir, { recursive: true, force: true });
+      await rm(join(process.cwd(), ".runs", runId), { recursive: true, force: true });
     }
   });
 });

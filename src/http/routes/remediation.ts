@@ -1,11 +1,15 @@
 import { Hono } from "hono";
 import type { RunsStore, RunStatus } from "../../db/runs-store.ts";
 import { formatPlanTrackingKey } from "../../domain/manifest.ts";
-import type { RemediationPlan } from "../../domain/remediation-plan.ts";
-import type {
-  RemediationVerificationResult,
-  StructuredRemediationOutput,
-  UpstreamTriageContext,
+import {
+  mergeRemediationPlans,
+  type RemediationPlan,
+} from "../../domain/remediation-plan.ts";
+import {
+  buildRemediationBranchName,
+  type RemediationVerificationResult,
+  type StructuredRemediationOutput,
+  type UpstreamTriageContext,
 } from "../../domain/remediation.ts";
 import {
   getCopilotPatchHttpStatus,
@@ -299,7 +303,16 @@ export function createRemediationRoute(
         400,
       );
     }
-    const plans = rawPlans.map((p) => assertPlan(p));
+    // Always prepare owned-library repos before consumer-repo targets so sequential
+    // DAG loops (e.g. Dagu max_concurrent=1) finish upstream triage first and can
+    // merge any consumer fallback plans into queued consumer workspaces (1 PR per repo).
+    const plans = rawPlans
+      .map((p) => assertPlan(p))
+      .sort((a, b) => {
+        const rank = (o: RemediationPlan["ownership"]) =>
+          o === "owned-library" ? 0 : 1;
+        return rank(a.ownership) - rank(b.ownership);
+      });
     const persist = typeof body.persist === "boolean" ? body.persist : true;
 
     const input: PrepareWorkspacesBatchInput = {
@@ -911,7 +924,11 @@ export function createRemediationRoute(
     const requestedTargetRepo =
       typeof body.targetRepo === "string" ? body.targetRepo.trim() : "";
 
-    type StoredWorkspace = PrepareWorkspaceResult & { plan: RemediationPlan };
+    type StoredWorkspace = PrepareWorkspaceResult & {
+      plan: RemediationPlan;
+      deferredExtraInstructions?: string[];
+      deferredUpstreamContexts?: UpstreamTriageContext[];
+    };
     let workspace: StoredWorkspace | null = null;
 
     if (
@@ -1280,17 +1297,6 @@ export function createRemediationRoute(
 
         if (isFallback) {
           abortScope.throwIfCancelled();
-          const fallbackBatch = await prepareRemediationWorkspacesBatch(
-            {
-              runId,
-              plans: fallbackPlans,
-              reuseExisting: true,
-              installDeps: false,
-              workspacesRoot,
-            },
-            abortScope.exec,
-          );
-          abortScope.throwIfCancelled();
           const upstreamNote = `Upstream owned-library (${ws.targetRepo}) fallback (${verify.copilotStatus || "fallback_to_consumers"}): ${verify.fallbackReason || "Refresh consumer lockfile or apply consumer-scoped fix."}`;
           const upstreamContext: UpstreamTriageContext = {
             repository: ws.targetRepo,
@@ -1300,16 +1306,104 @@ export function createRemediationRoute(
           };
 
           const consumerResults: Record<string, unknown>[] = [];
-          for (const consumerWs of fallbackBatch.workspaces) {
-            abortScope.throwIfCancelled();
-            const sub = await executeSingleWorkspace(consumerWs, {
-              allowConsumerFallback: false,
-              verifyDownstream: false,
-              extraInstructions: upstreamNote,
-              upstreamContext,
-            });
-            consumerResults.push(...sub);
+          const immediateFallbackPlans: RemediationPlan[] = [];
+
+          // If a consumer repo is already queued in workspaces.json for this run,
+          // merge this fallback plan into that queued workspace instead of opening
+          // a second competing PR against the same repository.
+          const storedBatch = persist
+            ? await readRunArtifactJson<{
+                workspaces?: StoredWorkspace[];
+                [key: string]: unknown;
+              }>(runId, "workspaces.json")
+            : null;
+          let storedBatchUpdated = false;
+
+          for (const fbPlan of fallbackPlans) {
+            const fbRepoLower = fbPlan.targetRepo.trim().toLowerCase();
+            const fbManifestDir = fbPlan.manifestDir ?? "";
+            const queued = storedBatch?.workspaces?.find(
+              (candidate) =>
+                candidate.plan.ownership === "consumer-repo" &&
+                candidate.targetRepo.trim().toLowerCase() === fbRepoLower &&
+                (candidate.plan.manifestDir ?? "") === fbManifestDir,
+            );
+
+            if (queued) {
+              const mergedPlan = mergeRemediationPlans(queued.plan, fbPlan);
+              const mergedBranch = buildRemediationBranchName(mergedPlan);
+              queued.plan = mergedPlan;
+              queued.remediationBranch = mergedBranch;
+              queued.deferredExtraInstructions = [
+                ...(queued.deferredExtraInstructions ?? []),
+                upstreamNote,
+              ];
+              queued.deferredUpstreamContexts = [
+                ...(queued.deferredUpstreamContexts ?? []),
+                upstreamContext,
+              ];
+              storedBatchUpdated = true;
+
+              runsStore?.updateRepo(runId, queued.targetRepo, {
+                plan: mergedPlan,
+                remediationBranch: mergedBranch,
+                currentStage: "prepare",
+              });
+              runsStore?.recordEvent(runId, {
+                targetRepo: formatPlanTrackingKey(mergedPlan),
+                stage: "plan",
+                status: "info",
+                message: `Merged fallback from ${ws.targetRepo} (${fbPlan.packageCount} pkg(s), ${fbPlan.cveCount} CVE(s)) into queued consumer plan — will remediate together in 1 PR (${mergedPlan.packageCount} pkg(s), ${mergedPlan.cveCount} CVE(s))`,
+              });
+
+              consumerResults.push({
+                ok: true,
+                status: "deferred_to_consumer",
+                runId,
+                targetRepo: queued.targetRepo,
+                remediationBranch: mergedBranch,
+                mergedFromUpstream: ws.targetRepo,
+                packageCount: mergedPlan.packageCount,
+                cveCount: mergedPlan.cveCount,
+              });
+            } else {
+              immediateFallbackPlans.push(fbPlan);
+            }
           }
+
+          if (storedBatchUpdated && storedBatch) {
+            await saveRunArtifact(
+              runId,
+              "workspaces.json",
+              `${JSON.stringify(storedBatch, null, 2)}\n`,
+            );
+          }
+
+          if (immediateFallbackPlans.length > 0) {
+            const fallbackBatch = await prepareRemediationWorkspacesBatch(
+              {
+                runId,
+                plans: immediateFallbackPlans,
+                reuseExisting: true,
+                installDeps: false,
+                workspacesRoot,
+              },
+              abortScope.exec,
+            );
+            abortScope.throwIfCancelled();
+
+            for (const consumerWs of fallbackBatch.workspaces) {
+              abortScope.throwIfCancelled();
+              const sub = await executeSingleWorkspace(consumerWs, {
+                allowConsumerFallback: false,
+                verifyDownstream: false,
+                extraInstructions: upstreamNote,
+                upstreamContext,
+              });
+              consumerResults.push(...sub);
+            }
+          }
+
           return consumerResults;
         }
 
@@ -1369,9 +1463,14 @@ export function createRemediationRoute(
 
     try {
       abortScope.throwIfCancelled();
+      const deferredInstructions =
+        workspace.deferredExtraInstructions?.filter(Boolean).join("\n\n") || undefined;
+      const deferredUpstream = workspace.deferredUpstreamContexts?.[0] ?? null;
       const results = await executeSingleWorkspace(workspace, {
         allowConsumerFallback: true,
         verifyDownstream,
+        extraInstructions: deferredInstructions,
+        upstreamContext: deferredUpstream,
       });
       const failed = results.filter(
         (r) => r.ok === false || r.status === "failed",

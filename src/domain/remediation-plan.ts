@@ -976,3 +976,154 @@ export function buildConsumerFallbackPlans(
 
   return fallbackPlans;
 }
+
+/**
+ * Merges an incoming plan (typically a consumer fallback plan from an owned library)
+ * into an existing plan for the same consumer repository so all vulnerabilities
+ * are remediated together in a single run and single Draft PR.
+ */
+export function mergeRemediationPlans(
+  base: RemediationPlan,
+  incoming: RemediationPlan,
+): RemediationPlan {
+  const pkgMap = new Map<string, RemediationPackagePlan>();
+
+  const addPackage = (pkg: RemediationPackagePlan) => {
+    const key = pkg.component.trim().toLowerCase();
+    const existing = pkgMap.get(key);
+    if (!existing) {
+      pkgMap.set(key, {
+        ...pkg,
+        paths: pkg.paths.map((p) => [...p]),
+        consumers: [...new Set(pkg.consumers)],
+        rootComponents: [...new Set(pkg.rootComponents)],
+        cves: [...new Set(pkg.cves)].sort(),
+        cveDetails: [...pkg.cveDetails].sort(sortCVEInfo),
+        findingIds: [...new Set(pkg.findingIds)].sort(),
+        portalUrls: pkg.portalUrls ? [...new Set(pkg.portalUrls)].sort() : undefined,
+      });
+      return;
+    }
+
+    const fixVersion =
+      existing.fixVersion && pkg.fixVersion
+        ? maxSemverVersion(existing.fixVersion, pkg.fixVersion)
+        : existing.fixVersion || pkg.fixVersion || null;
+
+    const pathSeen = new Set(existing.paths.map((p) => p.join("\0")));
+    const mergedPaths = [...existing.paths];
+    for (const p of pkg.paths) {
+      const sig = p.join("\0");
+      if (!pathSeen.has(sig)) {
+        pathSeen.add(sig);
+        mergedPaths.push([...p]);
+      }
+    }
+
+    const cveMap = new Map<string, Severity>();
+    for (const d of [...existing.cveDetails, ...pkg.cveDetails]) {
+      const prev = cveMap.get(d.name) ?? "UNKNOWN";
+      cveMap.set(d.name, higherSeverity(prev, d.severity));
+    }
+    for (const name of [...existing.cves, ...pkg.cves]) {
+      if (!cveMap.has(name)) {
+        cveMap.set(name, higherSeverity(existing.severity, pkg.severity));
+      }
+    }
+    const mergedCveDetails = [...cveMap.entries()]
+      .map(([name, severity]) => ({ name, severity }))
+      .sort(sortCVEInfo);
+    const mergedCves = [...cveMap.keys()].sort();
+
+    const portalUrls = [
+      ...new Set([...(existing.portalUrls ?? []), ...(pkg.portalUrls ?? [])]),
+    ].sort();
+
+    const version = existing.version || pkg.version;
+    const upgradeKind =
+      version && fixVersion
+        ? classifySemverUpgrade(version, fixVersion)
+        : existing.upgradeKind;
+
+    pkgMap.set(key, {
+      ...existing,
+      version,
+      fixVersion,
+      severity: higherSeverity(existing.severity, pkg.severity),
+      upgradeKind,
+      paths: mergedPaths,
+      consumers: [...new Set([...existing.consumers, ...pkg.consumers])].sort(),
+      rootComponents: [
+        ...new Set([...existing.rootComponents, ...pkg.rootComponents]),
+      ].sort(),
+      cves: mergedCves,
+      cveDetails: mergedCveDetails,
+      findingIds: [...new Set([...existing.findingIds, ...pkg.findingIds])].sort(),
+      ...(portalUrls.length > 0 ? { portalUrls } : {}),
+    });
+  };
+
+  for (const pkg of base.packages) addPackage(pkg);
+  for (const pkg of incoming.packages) addPackage(pkg);
+
+  const mergedPackages = [...pkgMap.values()].sort((a, b) =>
+    a.component.localeCompare(b.component),
+  );
+
+  let maxSeverity: Severity = higherSeverity(base.maxSeverity, incoming.maxSeverity);
+  const allCveMap = new Map<string, Severity>();
+  const allFindingIds = new Set<string>([...base.findingIds, ...incoming.findingIds]);
+  const allConsumers = new Set<string>([...base.consumers, ...incoming.consumers]);
+  const allRootComponents = new Set<string>([
+    ...base.rootComponents,
+    ...incoming.rootComponents,
+  ]);
+  const dedupParts: string[] = [];
+
+  for (const pkg of mergedPackages) {
+    maxSeverity = higherSeverity(maxSeverity, pkg.severity);
+    for (const d of pkg.cveDetails) {
+      const prev = allCveMap.get(d.name) ?? "UNKNOWN";
+      allCveMap.set(d.name, higherSeverity(prev, d.severity));
+    }
+    for (const id of pkg.findingIds) allFindingIds.add(id);
+    dedupParts.push(
+      `${pkg.component}@${pkg.version || pkg.fixVersion || "unknown"}->${pkg.fixVersion ?? ""}`,
+    );
+  }
+
+  const branch = base.branch || incoming.branch || "main";
+  let dedupKey: string;
+  if (mergedPackages.length === 1) {
+    const p = mergedPackages[0]!;
+    const kv = p.version || p.fixVersion || "unknown";
+    dedupKey =
+      branch === "main"
+        ? `remediate:${base.targetRepo}:${p.component}@${kv}`
+        : `remediate:${base.targetRepo}:${branch}:${p.component}@${kv}`;
+  } else {
+    dedupKey = `remediate:${base.targetRepo}:${branch}:batch-${sha256HexShort(dedupParts.join("|"))}`;
+  }
+
+  const cveDetails = [...allCveMap.entries()]
+    .map(([name, severity]) => ({ name, severity }))
+    .sort(sortCVEInfo);
+  const cves = [...allCveMap.keys()].sort();
+
+  const { isFallback: _ignored, ...baseRest } = base;
+  return {
+    ...baseRest,
+    dedupKey,
+    branch,
+    maxSeverity,
+    packageCount: mergedPackages.length,
+    cveCount: cves.length,
+    findingCount: allFindingIds.size || base.findingCount + incoming.findingCount,
+    consumers: [...allConsumers].sort(),
+    rootComponents: [...allRootComponents].sort(),
+    packages: mergedPackages,
+    cves,
+    cveDetails,
+    findingIds: [...allFindingIds].sort(),
+  };
+}
