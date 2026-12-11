@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { formatPlanArtifactSlug } from "../../domain/manifest.ts";
 import type { RemediationPlan } from "../../domain/remediation-plan.ts";
 import {
   buildCopilotRemediationPrompt,
@@ -357,7 +358,7 @@ export async function runCopilotRemediationPatch(
   }
 
   let artifacts: { promptPath: string; outputPath: string } | undefined;
-  const slug = input.plan.targetRepo.replace(/[^a-zA-Z0-9._-]+/g, "_");
+  const slug = formatPlanArtifactSlug(input.plan);
   const promptFile = `copilot-prompt-${slug}-attempt-${attempt}.md`;
   const outputFile = `copilot-output-${slug}-attempt-${attempt}.txt`;
 

@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { formatPlanArtifactSlug } from "../../domain/manifest.ts";
 import type { RemediationPlan } from "../../domain/remediation-plan.ts";
 import {
   buildDraftPrBody,
@@ -79,7 +80,7 @@ export async function createRemediationDraftPr(
     upstreamContext: input.upstreamContext,
   });
 
-  const slug = targetRepo.replace(/[^a-zA-Z0-9._-]+/g, "_");
+  const slug = formatPlanArtifactSlug(input.plan);
   const prReportPath = await saveRunArtifact(
     input.runId,
     `pr-report-${slug}.md`,

@@ -63,6 +63,7 @@ export interface RemediationPlan {
   dedupKey: string;
   targetRepo: string;
   branch: string;
+  isFallback?: boolean;
   reportedBranch?: string;
   branchSource?: BranchResolutionSource;
   ecosystem?: ManifestEcosystem;
@@ -954,6 +955,7 @@ export function buildConsumerFallbackPlans(
       dedupKey,
       targetRepo: consumerRepo,
       branch,
+      isFallback: true,
       ...(configuredBranch ? { branchSource: "config" as const } : {}),
       ownership: "consumer-repo",
       maxSeverity: maxSeverity === "UNKNOWN" ? plan.maxSeverity : maxSeverity,

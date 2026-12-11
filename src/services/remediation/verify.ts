@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { resolvePlanManifest } from "../../domain/manifest.ts";
+import { formatPlanArtifactSlug, resolvePlanManifest } from "../../domain/manifest.ts";
 import {
   buildConsumerFallbackPlans,
   type RemediationPlan,
@@ -765,7 +765,7 @@ export async function verifyRemediationWorkspace(
 
   let artifacts: { verificationPath: string } | undefined;
   if (persist) {
-    const slug = input.plan.targetRepo.replace(/[^a-zA-Z0-9._-]+/g, "_");
+    const slug = formatPlanArtifactSlug(input.plan);
     const verificationPath = await saveRunArtifact(
       input.runId,
       `verification-${slug}.json`,

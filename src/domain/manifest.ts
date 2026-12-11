@@ -140,3 +140,16 @@ export function formatPlanTrackingKey(plan: {
   const { manifestDir } = resolvePlanManifest(plan);
   return manifestDir ? `${repo} (${manifestDir})` : repo;
 }
+
+/**
+ * Returns a filesystem-safe artifact slug for a remediation plan.
+ * Consumer fallback plans receive a `-fallback` suffix so their logs and
+ * verification/PR artifacts never overwrite a direct plan for the same repo.
+ */
+export function formatPlanArtifactSlug(plan: {
+  targetRepo: string;
+  isFallback?: boolean;
+}): string {
+  const base = plan.targetRepo.replace(/[^a-zA-Z0-9._-]+/g, "_");
+  return plan.isFallback ? `${base}-fallback` : base;
+}

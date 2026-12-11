@@ -24,8 +24,8 @@ Let how npm propagates changes guide where and how you fix:
 Confirm a clean worktree (`git status --short`; if dirty, report `ENVIRONMENT_BLOCKED`), inspect the real dependency chain, and check published versions with `npm view`. Then choose the cleanest fix along this gradient:
 
 1. **Upgrade the upstream/direct parent dependency (preferred — fix at the source)**
-   - Prefer a compatible same-major parent upgrade (or a minimal, well-verified next-major upgrade if same-major has no fix).
-   - In an **`owned-library`**, prefer upgrading the direct parent whenever a clean upgrade is available so downstream consumers receive a real fix. Moving a genuinely dev-only parent from `dependencies` to `devDependencies` (`MOVED_TO_DEV_DEPENDENCIES`) is also valid after verifying with a clean `npm pack` consumer install.
+   - Prefer a compatible same-major parent upgrade first, and **proactively attempt a next-major / cross-major parent upgrade** when no same-major fix exists — TaskPilot opens Draft PRs gated by real install, build, lint, and test checks, so do **not** abort with `MANUAL_REVIEW_REQUIRED` solely because an upgrade is cross-major. Only fall back or report `MANUAL_REVIEW_REQUIRED` if the upgrade actually breaks build/tests and cannot be safely resolved.
+   - In an **`owned-library`**, prefer upgrading the direct parent (including verified cross-major upgrades) so downstream consumers receive a real fix. Moving a genuinely dev-only parent from `dependencies` to `devDependencies` (`MOVED_TO_DEV_DEPENDENCIES`) is also valid after verifying with a clean `npm pack` consumer install.
    - In a **`consumer-repo`**, if an owning library has already published a fixed version, upgrade that owning library (`UPSTREAM_LIBRARY_UPGRADED`).
 
 2. **Refresh the lockfile (lightweight)**
@@ -33,9 +33,12 @@ Confirm a clean worktree (`git status --short`; if dirty, report `ENVIRONMENT_BL
      - In a **`consumer-repo`** or **`owned-library` (`BUILD_OR_DEV`)**: refresh `package-lock.json` (`npm update <pkg> --package-lock-only` then `npm install --no-audit --no-fund`) and report `LOCKFILE_REFRESHED`.
      - In an **`owned-library` (`PUBLISHED_RUNTIME`)**: only when no clean parent upgrade improves the published constraint, leave the repo clean and report `RANGE_ALREADY_SATISFIED` so consumers refresh their lockfiles.
 
-3. **Version-scoped `overrides` (last resort, consumer / local build only)**
-   - Only when parent upgrades and lockfile refresh cannot resolve the advisory in a **`consumer-repo`** or **`owned-library` (`BUILD_OR_DEV`)**, add a minimal major-version-scoped `overrides` entry (e.g. `"parent@^12": { "pkg": "^6.29.1" }`), regenerate the lockfile, verify, and report `OVERRIDES_APPLIED`.
-   - If no compatible fix exists in an **`owned-library` (`PUBLISHED_RUNTIME`)**, revert your edits and report `NO_UPSTREAM_FIX_AVAILABLE`.
+3. **Version-scoped `overrides` + `DEPENDENCIES_OVERRIDES.md` (consumer / local build)**
+   - In a **`consumer-repo`** (including consumer fallback plans from an `owned-library`) or **`owned-library` (`BUILD_OR_DEV`)**, aim to remediate **all** reported vulnerabilities: when parent upgrades and lockfile refresh cannot resolve an advisory (for example, an upstream parent still pins an older major range such as `parse5@^7` or `tar@^7`), actively add a minimal version-scoped `overrides` entry in `package.json` (e.g. `"html-loader@^5": { "parse5": ">=8.1.1" }`), regenerate the lockfile, run full build/lint/test verification, and report `OVERRIDES_APPLIED`.
+   - **Document every override in `DEPENDENCIES_OVERRIDES.md`**: Because `package.json` does not support comments, whenever you add or update `overrides` in `package.json`, you **must** create or update `DEPENDENCIES_OVERRIDES.md` in the same directory as `package.json` with a Markdown table containing:
+     `| Override Key | Version | Advisories | Parent Chain | Removal Condition | Added |`
+     State clearly why the override is needed and the exact condition under which it can be safely removed in the future (e.g., once the parent package natively supports the patched major version).
+   - If no compatible upstream parent release exists in an **`owned-library` (`PUBLISHED_RUNTIME`)**, revert your edits and report `NO_UPSTREAM_FIX_AVAILABLE` so consumer fallback can apply verified `overrides` where npm actually honors them.
 
 ## Owned-Library (`PUBLISHED_RUNTIME`) Hard Rules & Enforcement
 
