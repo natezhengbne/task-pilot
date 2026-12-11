@@ -2,6 +2,7 @@ import { runCommand } from "../../shared/exec.ts";
 
 export interface GitHubRepoClient {
   getDefaultBranch?(repo: string): Promise<string | null>;
+  listRecentMergedPrBases?(repo: string, limit?: number): Promise<string[]>;
   getBranchSha(repo: string, branch: string): Promise<string>;
   getFileAtSha(repo: string, commitSha: string, filePath: string): Promise<string>;
 }
@@ -134,6 +135,7 @@ export class GhCliRepoClient implements GitHubRepoClient {
   private readonly defaultBranchCache = new Map<string, string>();
   private readonly shaCache = new Map<string, string>();
   private readonly fileCache = new Map<string, string>();
+  private readonly mergedPrBasesCache = new Map<string, string[]>();
 
   constructor(options: { timeoutMs?: number } = {}) {
     this.timeoutMs = options.timeoutMs ?? 30_000;
@@ -230,6 +232,26 @@ export class GhCliRepoClient implements GitHubRepoClient {
 
     this.shaCache.set(cacheKey, sha);
     return sha;
+  }
+
+  async listRecentMergedPrBases(repo: string, limit = 10): Promise<string[]> {
+    const { owner, name } = splitRepo(repo);
+    const cacheKey = `${owner.toLowerCase()}/${name.toLowerCase()}`;
+    const cached = this.mergedPrBasesCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+
+    const perPage = Math.max(1, Math.min(20, Math.floor(limit)));
+    const endpoint = `repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls?state=closed&sort=updated&direction=desc&per_page=${perPage}`;
+    const pulls = await this.ghApiJson<
+      Array<{ merged_at?: string | null; base?: { ref?: string | null } }>
+    >(endpoint);
+    const bases = Array.isArray(pulls)
+      ? pulls
+          .filter((pr) => Boolean(pr?.merged_at) && Boolean(pr?.base?.ref?.trim()))
+          .map((pr) => pr.base!.ref!.trim())
+      : [];
+    this.mergedPrBasesCache.set(cacheKey, bases);
+    return bases;
   }
 
   async getFileAtSha(

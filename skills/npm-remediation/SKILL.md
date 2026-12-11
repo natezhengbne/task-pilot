@@ -61,7 +61,7 @@ When making edits under `PUBLISHED_RUNTIME` (clean no-change `RANGE_ALREADY_SATI
 
 1. Inspect `git status --short`, `git diff --check`, and the diff to ensure minimal, clean changes.
 2. Run `npm ls <target-package> --all` to confirm no vulnerable version remains.
-3. Run all `verificationScripts` and inspect actual output (do not trust exit code `0` if compilation errors were logged).
+3. Inspect `.husky/*` hooks and `.github/workflows/` CI files in addition to `verificationScripts`, and run all repository verification/check commands (do not trust exit code `0` if compilation or type errors were logged).
 4. For `PUBLISHED_RUNTIME` fixes in an `owned-library`, set `"downstreamUpdateRequired": true`.
 
 ## Required Final Output

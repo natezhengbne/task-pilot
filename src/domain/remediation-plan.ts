@@ -57,7 +57,12 @@ export interface RemediationPackagePlan {
   portalUrls?: string[];
 }
 
-export type BranchResolutionSource = "config" | "github-default" | "reported";
+export type BranchResolutionSource =
+  | "config"
+  | "pr-history"
+  | "ai-inferred"
+  | "github-default"
+  | "reported";
 
 export interface RemediationPlan {
   dedupKey: string;
@@ -86,6 +91,16 @@ export interface RemediationPlan {
 export interface PlanRemediationsOptions {
   ownershipRules?: OwnershipRules;
   github?: GitHubRepoClient;
+  /**
+   * Optional AI callback to infer the target PR base branch when `repoBaseBranches`
+   * does not configure the repo and recent merged PR history is ambiguous.
+   */
+  inferBaseBranch?: (input: {
+    repo: string;
+    defaultBranch: string | null;
+    reportedBranch: string;
+    recentMergedPrBases: string[];
+  }) => Promise<string | null>;
   /**
    * When true (default when `github` is supplied), GitHub CLI/API errors fail
    * fast instead of silently falling back to source hints, so n8n highlights
@@ -444,17 +459,11 @@ export async function planRemediations(
       return resolved;
     }
 
+    let ghDefault: string | null = null;
     if (github?.getDefaultBranch) {
       try {
-        const ghDefault = await github.getDefaultBranch(targetRepo);
-        if (ghDefault?.trim()) {
-          const resolved = {
-            branch: ghDefault.trim(),
-            source: "github-default" as const,
-          };
-          defaultBranchLookupCache.set(cacheKey, resolved);
-          return resolved;
-        }
+        const raw = await github.getDefaultBranch(targetRepo);
+        ghDefault = raw?.trim() || null;
       } catch (err) {
         if (strictGitHub) {
           throw err;
@@ -466,6 +475,68 @@ export async function planRemediations(
           error: err instanceof Error ? err.message : String(err),
         });
       }
+    }
+
+    // When repoBaseBranches is not explicitly configured, inspect recent merged
+    // PR base branches (and optionally AI inference if ambiguous) so repos that
+    // merge PRs into e.g. `develop` instead of `main` work without manual config.
+    let recentMergedPrBases: string[] = [];
+    if (github?.listRecentMergedPrBases) {
+      try {
+        recentMergedPrBases = await github.listRecentMergedPrBases(targetRepo, 10);
+      } catch {
+        // Best-effort only; never fail planning if PR history is unavailable
+      }
+    }
+
+    if (recentMergedPrBases.length > 0) {
+      const counts = new Map<string, number>();
+      for (const b of recentMergedPrBases) {
+        counts.set(b, (counts.get(b) ?? 0) + 1);
+      }
+      const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+      const [topBranch, topCount] = ranked[0]!;
+      const clearMajority =
+        topCount >= 2 && topCount / recentMergedPrBases.length >= 0.6;
+
+      if (clearMajority && topBranch !== ghDefault) {
+        const resolved = { branch: topBranch, source: "pr-history" as const };
+        defaultBranchLookupCache.set(cacheKey, resolved);
+        return resolved;
+      }
+
+      const isAmbiguous =
+        !clearMajority &&
+        recentMergedPrBases.some((b) => b !== (ghDefault ?? reportedBranch));
+      if (isAmbiguous && options.inferBaseBranch) {
+        try {
+          const aiBranch = await options.inferBaseBranch({
+            repo: targetRepo,
+            defaultBranch: ghDefault,
+            reportedBranch,
+            recentMergedPrBases,
+          });
+          if (aiBranch?.trim()) {
+            const resolved = {
+              branch: aiBranch.trim(),
+              source: "ai-inferred" as const,
+            };
+            defaultBranchLookupCache.set(cacheKey, resolved);
+            return resolved;
+          }
+        } catch {
+          // Fall through cleanly to github-default / reported
+        }
+      }
+    }
+
+    if (ghDefault) {
+      const resolved = {
+        branch: ghDefault,
+        source: "github-default" as const,
+      };
+      defaultBranchLookupCache.set(cacheKey, resolved);
+      return resolved;
     }
 
     defaultBranchLookupCache.set(cacheKey, null);

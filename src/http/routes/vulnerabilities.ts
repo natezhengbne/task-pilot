@@ -13,6 +13,11 @@ import {
   type GitHubRepoClient,
 } from "../../services/github/client.ts";
 import {
+  getCopilotBinary,
+  getDefaultCopilotModel,
+} from "../../services/remediation/copilot.ts";
+import { runCommand } from "../../shared/exec.ts";
+import {
   ownershipRulesFromScopes,
   type OwnershipRules,
 } from "../../services/npm/lockfile.ts";
@@ -317,9 +322,48 @@ export function createVulnerabilitiesRoute(
     const releaseActivity = runsStore?.trackRunActivity(runId);
     runsStore?.ensureRun(runId, { currentStep: "plan" });
     try {
+      const inferBaseBranchWithAi = useGitHub
+        ? async (ctx: {
+            repo: string;
+            defaultBranch: string | null;
+            reportedBranch: string;
+            recentMergedPrBases: string[];
+          }): Promise<string | null> => {
+            const prompt = [
+              `Choose the target base branch for security remediation PRs in repository ${ctx.repo}.`,
+              `GitHub default_branch: ${ctx.defaultBranch ?? "(unknown)"}`,
+              `Vulnerability reported branch: ${ctx.reportedBranch}`,
+              `Recent merged PR base branches (newest first): ${ctx.recentMergedPrBases.join(", ")}`,
+              'Return ONLY a JSON object: {"branch":"<branch-name>"} using one of the known branch names above.',
+            ].join("\n");
+            const res = await runCommand(
+              [
+                getCopilotBinary(),
+                "--model",
+                getDefaultCopilotModel(),
+                "-p",
+                prompt,
+                "-s",
+                "--no-custom-instructions",
+              ],
+              { timeoutMs: 30_000 },
+            );
+            if (res.exitCode !== 0 || res.timedOut) return null;
+            const match =
+              res.stdout.match(/```json\s*([\s\S]*?)```/i) ??
+              res.stdout.match(/(\{[\s\S]*\})/);
+            if (!match?.[1]) return null;
+            const parsed = JSON.parse(match[1]) as { branch?: unknown };
+            return typeof parsed.branch === "string" && parsed.branch.trim()
+              ? parsed.branch.trim()
+              : null;
+          }
+        : undefined;
+
       const result = await planRemediations(findings, {
         ownershipRules,
         github: useGitHub ? createGitHubClient() : undefined,
+        inferBaseBranch: inferBaseBranchWithAi,
         strictGitHub,
       });
       const durationMs = Math.round(performance.now() - startMs);

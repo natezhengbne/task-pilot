@@ -6,11 +6,13 @@ import { RemediationStore } from "../../src/db/remediation-store.ts";
 import { RunsStore } from "../../src/db/runs-store.ts";
 import {
   mergeRemediationPlans,
+  planRemediations,
   type RemediationPlan,
 } from "../../src/domain/remediation-plan.ts";
 import { createApp } from "../../src/http/app.ts";
 import {
   ensureCleanWorkspaceBranch,
+  inspectPackageScripts,
   type CommandRunner,
 } from "../../src/services/remediation/workspace.ts";
 import { saveRunArtifact } from "../../src/shared/runs.ts";
@@ -2358,6 +2360,266 @@ describe("http/remediation", () => {
       expect(copilotCalls).toBe(2);
       expect(rescuePromptSeen).toContain("TS2578");
       expect(rescuePromptSeen).toContain("husky - pre-commit script failed");
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("inspectPackageScripts discovers custom check scripts from .husky/pre-commit and .github/workflows", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "task-pilot-discover-scripts-"));
+    try {
+      await mkdir(join(tempDir, ".husky"), { recursive: true });
+      await mkdir(join(tempDir, ".github", "workflows"), { recursive: true });
+      await Bun.write(
+        join(tempDir, "package.json"),
+        JSON.stringify({
+          name: "custom-app",
+          scripts: {
+            build: "vite build",
+            "verify:types": "tsc --noEmit",
+            "test:ci": "vitest run",
+            deploy: "echo deploy",
+          },
+        }),
+      );
+      await Bun.write(
+        join(tempDir, ".husky", "pre-commit"),
+        "#!/bin/sh\nnpm run verify:types\n",
+      );
+      await Bun.write(
+        join(tempDir, ".github", "workflows", "ci.yaml"),
+        "jobs:\n  ci:\n    steps:\n      - run: npm run test:ci\n      - run: npm run deploy\n",
+      );
+
+      const info = await inspectPackageScripts(tempDir);
+      expect(info.recommendedVerifyCommands).toContain("npm run build");
+      expect(info.recommendedVerifyCommands).toContain("npm run verify:types");
+      expect(info.recommendedVerifyCommands).toContain("npm run test:ci");
+      expect(info.recommendedVerifyCommands).not.toContain("npm run deploy");
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("planRemediations infers target base branch from PR history or AI when not configured in repoBaseBranches", async () => {
+    const finding = {
+      id: "f-branch-1",
+      dedupeKey: "wiz:acme-org/app-dev:ws:7.5.11:CVE-2026-140009",
+      source: "wiz-graphql",
+      packageName: "ws",
+      installedVersion: "7.5.11",
+      fixedVersion: "7.5.14",
+      recommendedVersion: "7.5.14",
+      severity: "HIGH" as const,
+      cve: "CVE-2026-140009",
+      status: "OPEN",
+      risk: { cvssScore: 7.5, hasExploit: false, hasCisaKevExploit: false },
+      firstDetectedAt: null,
+      lastDetectedAt: null,
+      description: null,
+      dependency: {
+        transitivity: "TRANSITIVE" as const,
+        introducedBy: null,
+        ecosystem: "npm",
+      },
+      detectedIn: {
+        repository: "acme-org/app-dev",
+        branch: "main",
+        manifestPath: "/package-lock.json",
+      },
+      portalUrl: null,
+    };
+
+    const lockfileJson = JSON.stringify({
+      name: "app-dev",
+      lockfileVersion: 3,
+      packages: {
+        "": { name: "app-dev", version: "1.0.0" },
+        "node_modules/ws": { version: "7.5.11" },
+      },
+    });
+
+    // Case 1: clear majority of merged PRs target `develop` -> pr-history wins over default_branch `main`
+    const res1 = await planRemediations([finding], {
+      github: {
+        getDefaultBranch: async () => "main",
+        listRecentMergedPrBases: async () => ["develop", "develop", "develop", "main"],
+        getBranchSha: async () => "sha-dev",
+        getFileAtSha: async () => lockfileJson,
+      },
+    });
+    expect(res1.plans[0]?.branch).toBe("develop");
+    expect(res1.plans[0]?.branchSource).toBe("pr-history");
+
+    // Case 2: ambiguous PR history -> inferBaseBranch AI callback decides
+    let aiCalled = false;
+    const res2 = await planRemediations([finding], {
+      github: {
+        getDefaultBranch: async () => "main",
+        listRecentMergedPrBases: async () => ["develop", "main"],
+        getBranchSha: async () => "sha-dev",
+        getFileAtSha: async () => lockfileJson,
+      },
+      inferBaseBranch: async () => {
+        aiCalled = true;
+        return "develop";
+      },
+    });
+    expect(aiCalled).toBe(true);
+    expect(res2.plans[0]?.branch).toBe("develop");
+    expect(res2.plans[0]?.branchSource).toBe("ai-inferred");
+
+    // Case 3: explicit repoBaseBranches config still takes highest priority
+    const res3 = await planRemediations([finding], {
+      ownershipRules: { repoBaseBranches: { "acme-org/app-dev": "release/v2" } },
+      github: {
+        getDefaultBranch: async () => "main",
+        listRecentMergedPrBases: async () => ["develop", "develop", "develop"],
+        getBranchSha: async () => "sha-rel",
+        getFileAtSha: async () => lockfileJson,
+      },
+    });
+    expect(res3.plans[0]?.branch).toBe("release/v2");
+    expect(res3.plans[0]?.branchSource).toBe("config");
+  });
+
+  test("POST /api/remediation/pr adapts PR body and commit message via AI when PR template and commitlint exist", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "task-pilot-pr-template-"));
+    try {
+      await mkdir(join(tempDir, ".github"), { recursive: true });
+      await Bun.write(
+        join(tempDir, ".github", "PULL_REQUEST_TEMPLATE.md"),
+        "## Summary\n<!-- describe -->\n## Security Checklist\n- [ ] Verified\n",
+      );
+      await Bun.write(
+        join(tempDir, "commitlint.config.js"),
+        "module.exports = { extends: ['@commitlint/config-conventional'] };\n",
+      );
+
+      let commitMsgSeen = "";
+      const app = createApp({
+        exec: async (cmd) => {
+          if (cmd[0] === "copilot") {
+            return {
+              exitCode: 0,
+              stdout:
+                '```json\n{"commitMessage":"chore(deps): bump shell-quote to 1.11.0","prBody":"## Summary\\nUpgraded shell-quote to 1.11.0 (CVE-2026-102422).\\n## Security Checklist\\n- [x] Verified"}\n```',
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "git" && cmd[1] === "status") {
+            return { exitCode: 0, stdout: " M package-lock.json\n", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "git" && cmd.includes("commit")) {
+            commitMsgSeen = cmd[cmd.indexOf("-m") + 1] ?? "";
+            return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
+            return { exitCode: 0, stdout: "[]", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "create") {
+            return {
+              exitCode: 0,
+              stdout: "https://github.com/acme-org/shared-utils/pull/123\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+        },
+        enableLogging: false,
+      });
+
+      const res = await app.request("/api/remediation/pr", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId: "test-pr-template",
+          workspacePath: tempDir,
+          plan: samplePlan,
+          remediationBranch: "fix/vuln-shell-quote-1-11-0-2ed78cc0",
+          persist: false,
+        }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { body: string };
+      expect(body.body).toContain("## Security Checklist");
+      expect(commitMsgSeen).toBe("chore(deps): bump shell-quote to 1.11.0");
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("POST /api/remediation/verify uses AI silent-failure review when a command exits 0 with error output", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "task-pilot-silent-ai-"));
+    try {
+      await Bun.write(
+        join(tempDir, "package.json"),
+        JSON.stringify({ name: "vite-app", scripts: { build: "vite build" } }),
+      );
+      await Bun.write(
+        join(tempDir, "package-lock.json"),
+        JSON.stringify({
+          name: "vite-app",
+          lockfileVersion: 3,
+          packages: {
+            "": { name: "vite-app", version: "1.0.0" },
+            "node_modules/shell-quote": { version: "1.11.0" },
+          },
+        }),
+      );
+
+      const consumerPlan: RemediationPlan = {
+        ...samplePlan,
+        ownership: "consumer-repo",
+      };
+
+      const app = createApp({
+        exec: async (cmd) => {
+          if (cmd[0] === "copilot") {
+            return {
+              exitCode: 0,
+              stdout:
+                '{"failed": true, "reason": "Vite/TypeScript build failed with TS2304 despite exit code 0."}',
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "git" && cmd[1] === "status") {
+            return { exitCode: 0, stdout: " M package-lock.json\n", stderr: "", timedOut: false };
+          }
+          if (cmd.join(" ").includes("npm run build")) {
+            return {
+              exitCode: 0,
+              stdout: "vite v6.0.0 building for production...\nBuild failed with 1 error:\nsrc/index.ts:10:2: error TS2304: Cannot find name 'Foo'.\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+        },
+        enableLogging: false,
+      });
+
+      const res = await app.request("/api/remediation/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId: "test-silent-ai",
+          workspacePath: tempDir,
+          plan: consumerPlan,
+          persist: false,
+        }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        passed: boolean;
+        commands: Array<{ passed: boolean; stderrTail: string }>;
+      };
+      expect(body.passed).toBe(false);
+      expect(body.commands[0]?.passed).toBe(false);
+      expect(body.commands[0]?.stderrTail).toContain("AI silent-failure review");
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }

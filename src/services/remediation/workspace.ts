@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { resolvePlanManifest } from "../../domain/manifest.ts";
@@ -175,6 +175,67 @@ export async function inspectPackageScripts(workspacePath: string): Promise<{
     const recommendedVerifyCommands = detectedScripts
       .filter((s) => s !== "lint")
       .map((s) => (s === "test" ? "npm test" : `npm run ${s}`));
+
+    // Dynamically discover additional verification scripts referenced by
+    // `.husky/pre-commit` or `.github/workflows/*.{yml,yaml}` so repos with
+    // custom check names (e.g. `test:ci`, `verify`, `type-check`) are covered
+    // automatically without hardcoding every script name.
+    const hookAndCiFiles: string[] = [];
+    const huskyPreCommit = join(workspacePath, ".husky", "pre-commit");
+    if (existsSync(huskyPreCommit)) {
+      hookAndCiFiles.push(huskyPreCommit);
+    }
+    const workflowsDir = join(workspacePath, ".github", "workflows");
+    if (existsSync(workflowsDir)) {
+      try {
+        for (const entry of readdirSync(workflowsDir)) {
+          if (/\.(ya?ml)$/i.test(entry)) {
+            hookAndCiFiles.push(join(workflowsDir, entry));
+          }
+        }
+      } catch {
+        // Ignore unreadable workflow directory
+      }
+    }
+
+    const EXCLUDED_CI_SCRIPT_RE =
+      /^(start|dev|serve|watch|clean|prepare|install|publish|deploy|release|storybook|preview|e2e|cypress|playwright|format:fix|lint:fix)\b/i;
+    const VERIFY_LIKE_SCRIPT_RE =
+      /(check|test|build|type|verify|validate|compile|tsc)/i;
+    const seenCmds = new Set(recommendedVerifyCommands);
+
+    for (const filePath of hookAndCiFiles) {
+      try {
+        const text = await Bun.file(filePath).text();
+        const matches = text.matchAll(/\bnpm\s+run\s+([a-zA-Z0-9:._-]+)/g);
+        for (const m of matches) {
+          const scriptName = m[1]?.trim();
+          if (
+            !scriptName ||
+            typeof scripts[scriptName] !== "string" ||
+            !String(scripts[scriptName]).trim()
+          ) {
+            continue;
+          }
+          if (
+            EXCLUDED_CI_SCRIPT_RE.test(scriptName) ||
+            !VERIFY_LIKE_SCRIPT_RE.test(scriptName)
+          ) {
+            continue;
+          }
+          const cmd = `npm run ${scriptName}`;
+          if (!seenCmds.has(cmd)) {
+            seenCmds.add(cmd);
+            recommendedVerifyCommands.push(cmd);
+            if (!detectedScripts.includes(scriptName)) {
+              detectedScripts.push(scriptName);
+            }
+          }
+        }
+      } catch {
+        // Ignore unreadable hook/workflow file
+      }
+    }
 
     return {
       packageName,

@@ -23,6 +23,7 @@ import { checkPackageSatisfiedInLockfile, indexLockfilePackageVersions } from ".
 import { runCommand } from "../../shared/exec.ts";
 import { loadDefaultOwnershipRules } from "../../shared/ownership-config.ts";
 import { ensureRunDir, saveRunArtifact } from "../../shared/runs.ts";
+import { getCopilotBinary, getDefaultCopilotModel } from "./copilot.ts";
 import {
   getWorkspaceGitChanges,
   inspectGoModule,
@@ -139,6 +140,76 @@ export function detectSilentCommandFailure(
   return null;
 }
 
+const SUSPICIOUS_ZERO_EXIT_RE =
+  /(?:^|\n)\s*(?:ERROR in |Build failed|Compilation failed|SyntaxError:|TypeError:|ReferenceError:|FAIL\s+\S+|.*error TS\d{4}:|UnhandledPromiseRejection)/m;
+
+export function hasSuspiciousZeroExitOutput(
+  stdout: string,
+  stderr: string,
+): boolean {
+  const combined = stripAnsi(`${stdout}\n${stderr}`);
+  if (!SUSPICIOUS_ZERO_EXIT_RE.test(combined)) {
+    return false;
+  }
+  // Jest unit tests frequently assert on expected console.error/TypeError logs
+  // while reporting all suites passed cleanly.
+  if (
+    /Test Suites:\s+\d+\s+passed,\s+\d+\s+total/i.test(combined) &&
+    !/Test Suites:.*\d+\s+failed/i.test(combined)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function reviewSilentFailureWithAi(
+  command: string,
+  stdout: string,
+  stderr: string,
+  cwd: string,
+  exec: CommandRunner,
+): Promise<string | null> {
+  const combined = stripAnsi(`${stdout}\n${stderr}`).trim();
+  const excerpt = combined.length > 4000 ? combined.slice(-4000) : combined;
+  const prompt = [
+    `Command \`${command}\` exited with code 0, but its output contains error-like lines.`,
+    "Determine whether the command actually suffered a silent build/compile/test failure (true) or succeeded normally with harmless warnings/expected test logs (false).",
+    `Output tail:\n\`\`\`\n${excerpt}\n\`\`\``,
+    'Return ONLY a JSON object: {"failed": true|false, "reason": "short explanation"}',
+  ].join("\n\n");
+
+  try {
+    const res = await exec(
+      [
+        getCopilotBinary(),
+        "--model",
+        getDefaultCopilotModel(),
+        "-p",
+        prompt,
+        "-s",
+        "--no-custom-instructions",
+      ],
+      { cwd, timeoutMs: 30_000 },
+    );
+    if (res.exitCode !== 0 || res.timedOut) return null;
+    const match =
+      res.stdout.match(/```json\s*([\s\S]*?)```/i) ??
+      res.stdout.match(/(\{[\s\S]*\})/);
+    if (!match?.[1]) return null;
+    const parsed = JSON.parse(match[1]) as { failed?: unknown; reason?: unknown };
+    if (parsed.failed === true) {
+      const reason =
+        typeof parsed.reason === "string" && parsed.reason.trim()
+          ? parsed.reason.trim()
+          : "AI review detected silent build/test failure despite exit code 0.";
+      return `AI silent-failure review: ${reason}`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 async function execShellStep(
   command: string,
   cwd: string,
@@ -148,10 +219,24 @@ async function execShellStep(
   const start = performance.now();
   const res = await exec(shellCommand(command), { cwd, timeoutMs });
   const durationMs = Math.round(performance.now() - start);
-  const silentFailure =
+  let silentFailure =
     !res.timedOut && res.exitCode === 0
       ? detectSilentCommandFailure(res.stdout, res.stderr)
       : null;
+  if (
+    !silentFailure &&
+    !res.timedOut &&
+    res.exitCode === 0 &&
+    hasSuspiciousZeroExitOutput(res.stdout, res.stderr)
+  ) {
+    silentFailure = await reviewSilentFailureWithAi(
+      command,
+      res.stdout,
+      res.stderr,
+      cwd,
+      exec,
+    );
+  }
   const passed = !res.timedOut && res.exitCode === 0 && !silentFailure;
   const rawStderrTail = tail(res.stderr);
   const stderrTail = silentFailure

@@ -636,9 +636,13 @@ export function buildDraftPrBody(input: DraftPrBodyInput): string {
     const sourceDetail =
       plan.branchSource === "config"
         ? "configured via `repoBaseBranches`"
-        : plan.branchSource === "github-default"
-          ? "resolved from GitHub `default_branch`"
-          : "resolved target branch";
+        : plan.branchSource === "pr-history"
+          ? "inferred from recent merged PR target branches"
+          : plan.branchSource === "ai-inferred"
+            ? "inferred by AI from repository branch/PR history"
+            : plan.branchSource === "github-default"
+              ? "resolved from GitHub `default_branch`"
+              : "resolved target branch";
     lines.push(
       `- **Base Branch**: \`${baseBranch}\` (${sourceDetail}; vulnerability reported on \`${plan.reportedBranch}\`)`,
     );

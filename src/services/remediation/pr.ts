@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { formatPlanArtifactSlug } from "../../domain/manifest.ts";
 import type { RemediationPlan } from "../../domain/remediation-plan.ts";
 import {
@@ -9,6 +10,7 @@ import {
 } from "../../domain/remediation.ts";
 import { runCommand } from "../../shared/exec.ts";
 import { saveRunArtifact } from "../../shared/runs.ts";
+import { getCopilotBinary, getDefaultCopilotModel } from "./copilot.ts";
 import { getWorkspaceGitChanges, type CommandRunner } from "./workspace.ts";
 
 export interface CreateDraftPrInput {
@@ -48,6 +50,117 @@ export interface CreateDraftPrResult {
   };
 }
 
+async function findFirstMatchingFile(
+  dir: string,
+  pattern: RegExp,
+): Promise<{ path: string; content: string } | null> {
+  if (!existsSync(dir)) return null;
+  try {
+    for (const entry of readdirSync(dir)) {
+      if (pattern.test(entry)) {
+        const full = join(dir, entry);
+        const content = await Bun.file(full).text();
+        if (content.trim()) {
+          return { path: full, content: content.slice(0, 6000) };
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable directory
+  }
+  return null;
+}
+
+/**
+ * When a repository defines its own PR template (e.g. `.github/pull_request_template.md`)
+ * or commit message rules (`commitlint.config.*` / `.husky/commit-msg`), asks AI to adapt
+ * the PR body and/or commit message to match those conventions. Falls back gracefully to
+ * the deterministic defaults on any error or when neither file is present.
+ */
+async function adaptPrConventionsWithAi(params: {
+  workspacePath: string;
+  defaultTitle: string;
+  defaultBody: string;
+  defaultCommitMessage: string;
+  exec: CommandRunner;
+}): Promise<{ body: string; commitMessage: string }> {
+  const { workspacePath, defaultTitle, defaultBody, defaultCommitMessage, exec } = params;
+  if (!workspacePath || !existsSync(workspacePath)) {
+    return { body: defaultBody, commitMessage: defaultCommitMessage };
+  }
+
+  const prTemplate =
+    (await findFirstMatchingFile(join(workspacePath, ".github"), /^pull_request_template\.md$/i)) ??
+    (await findFirstMatchingFile(join(workspacePath, "docs"), /^pull_request_template\.md$/i)) ??
+    (await findFirstMatchingFile(workspacePath, /^pull_request_template\.md$/i));
+
+  const commitRule =
+    (await findFirstMatchingFile(workspacePath, /^(\.?commitlint(\.config)?\..+|commitlint\.config\..+)$/i)) ??
+    (await findFirstMatchingFile(join(workspacePath, ".husky"), /^commit-msg$/i));
+
+  if (!prTemplate && !commitRule) {
+    return { body: defaultBody, commitMessage: defaultCommitMessage };
+  }
+
+  const promptParts = [
+    "Adapt the automated security remediation PR metadata to match this repository's conventions.",
+    "Preserve all factual details (packages, versions, CVEs, Wiz links, verification results, DEPENDENCIES_OVERRIDES.md notes).",
+    `Default PR title: ${defaultTitle}`,
+    `Default commit message: ${defaultCommitMessage}`,
+  ];
+  if (prTemplate) {
+    promptParts.push(
+      `Repository PR template (${prTemplate.path}):\n\`\`\`markdown\n${prTemplate.content}\n\`\`\``,
+    );
+  }
+  if (commitRule) {
+    promptParts.push(
+      `Repository commit rule (${commitRule.path}):\n\`\`\`\n${commitRule.content}\n\`\`\``,
+    );
+  }
+  promptParts.push(
+    `Default PR body:\n\`\`\`markdown\n${defaultBody.slice(0, 8000)}\n\`\`\``,
+    'Return ONLY a single fenced JSON block: ```json\n{"commitMessage":"...","prBody":"..."}\n``` (omit a field if no change is needed).',
+  );
+
+  try {
+    const res = await exec(
+      [
+        getCopilotBinary(),
+        "--model",
+        getDefaultCopilotModel(),
+        "-p",
+        promptParts.join("\n\n"),
+        "-s",
+        "--no-custom-instructions",
+      ],
+      { cwd: workspacePath, timeoutMs: 45_000 },
+    );
+    if (res.exitCode !== 0 || res.timedOut) {
+      return { body: defaultBody, commitMessage: defaultCommitMessage };
+    }
+    const match = res.stdout.match(/```json\s*([\s\S]*?)```/i) ?? res.stdout.match(/(\{[\s\S]*\})/);
+    if (!match?.[1]) {
+      return { body: defaultBody, commitMessage: defaultCommitMessage };
+    }
+    const parsed = JSON.parse(match[1]) as {
+      commitMessage?: unknown;
+      prBody?: unknown;
+    };
+    const nextBody =
+      typeof parsed.prBody === "string" && parsed.prBody.trim().length > 20
+        ? parsed.prBody.trim()
+        : defaultBody;
+    const nextCommit =
+      typeof parsed.commitMessage === "string" && parsed.commitMessage.trim().length > 3
+        ? parsed.commitMessage.trim()
+        : defaultCommitMessage;
+    return { body: nextBody, commitMessage: nextCommit };
+  } catch {
+    return { body: defaultBody, commitMessage: defaultCommitMessage };
+  }
+}
+
 /**
  * Commits verified workspace changes, pushes the temporary branch (force-updating
  * the deterministic remediation branch so re-runs do not fail with non-fast-forward),
@@ -71,7 +184,7 @@ export async function createRemediationDraftPr(
   }
 
   const title = input.title?.trim() || buildDraftPrTitle(input.plan);
-  const body = buildDraftPrBody({
+  const rawBody = buildDraftPrBody({
     plan: input.plan,
     baseBranch,
     remediationBranch,
@@ -79,6 +192,15 @@ export async function createRemediationDraftPr(
     copilotSummary: input.copilotSummary,
     upstreamContext: input.upstreamContext,
   });
+  const adapted = await adaptPrConventionsWithAi({
+    workspacePath: input.workspacePath,
+    defaultTitle: title,
+    defaultBody: rawBody,
+    defaultCommitMessage: input.commitMessage?.trim() || title,
+    exec,
+  });
+  const body = adapted.body;
+  const effectiveCommitMessage = adapted.commitMessage;
 
   const slug = formatPlanArtifactSlug(input.plan);
   const prReportPath = await saveRunArtifact(
@@ -181,7 +303,7 @@ export async function createRemediationDraftPr(
         );
       }
 
-      const commitMsg = input.commitMessage?.trim() || title;
+      const commitMsg = effectiveCommitMessage;
       const commitRes = await exec(
         [
           "git", "-c", "trailer.Co-authored-by.ifExists=addIfDifferent",
