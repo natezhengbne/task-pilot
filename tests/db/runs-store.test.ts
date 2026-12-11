@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { RemediationStore } from "../../src/db/remediation-store.ts";
 import { RunsStore, type RunSnapshot } from "../../src/db/runs-store.ts";
 import type { RemediationPlan } from "../../src/domain/remediation-plan.ts";
 
-function makePlan(targetRepo: string, severity: "CRITICAL" | "HIGH" = "HIGH"): RemediationPlan {
+function makePlan(
+  targetRepo: string,
+  severity: "CRITICAL" | "HIGH" = "HIGH",
+): RemediationPlan {
   return {
     dedupKey: `remediate:${targetRepo}:pkg@1.0.0`,
     targetRepo,
@@ -21,27 +25,124 @@ function makePlan(targetRepo: string, severity: "CRITICAL" | "HIGH" = "HIGH"): R
   };
 }
 
-describe("db/runs-store", () => {
-  test("tracks a multi-repo run from ingest through plan, remediation stages, and auto-finalization", () => {
+describe("db/runs-store (generic core)", () => {
+  test("manages business-agnostic queued runs, steps, events, and server-restart interruption", () => {
     const store = new RunsStore(":memory:");
     try {
+      const created = store.createRun({
+        workflowId: "release-check",
+        triggerSource: "ui",
+        params: { env: "staging", dryRun: true },
+        status: "queued",
+      });
+      expect(created.runId).toBe("run-1");
+      expect(created.workflowId).toBe("release-check");
+      expect(created.triggerSource).toBe("ui");
+      expect(created.params).toEqual({ env: "staging", dryRun: true });
+      expect(created.status).toBe("queued");
+      expect(created.startedAt).toBeNull();
+      expect(store.listQueuedRuns()).toHaveLength(1);
+
+      store.markRunStarted(created.runId, "build");
+      store.upsertStep(created.runId, {
+        stepId: "build",
+        seq: 0,
+        name: "Build Artifacts",
+        status: "running",
+      });
+      store.upsertStep(created.runId, {
+        stepId: "build",
+        status: "completed",
+        output: { artifacts: 3 },
+        durationMs: 420,
+      });
+      store.upsertStep(created.runId, {
+        stepId: "deploy",
+        seq: 1,
+        name: "Deploy Staging",
+        status: "running",
+      });
+      store.recordEvent(created.runId, {
+        scope: "staging",
+        stepId: "deploy",
+        status: "info",
+        message: "Uploading bundle",
+      });
+      store.updateSummary(created.runId, { artifacts: 3, env: "staging" });
+
+      const midSnap = store.getRunSnapshot(created.runId)!;
+      expect(midSnap.run.status).toBe("running");
+      expect(midSnap.run.startedAt).not.toBeNull();
+      expect(midSnap.run.summary).toEqual({ artifacts: 3, env: "staging" });
+      expect(midSnap.steps).toHaveLength(2);
+      expect(midSnap.steps[0]?.status).toBe("completed");
+      expect(midSnap.steps[0]?.output).toEqual({ artifacts: 3 });
+      expect(midSnap.steps[1]?.status).toBe("running");
+      expect(midSnap.events).toHaveLength(1);
+      expect(midSnap.events[0]?.scope).toBe("staging");
+
+      const interrupted = store.interruptInFlightRuns("Interrupted by server restart");
+      expect(interrupted).toEqual([created.runId]);
+
+      const afterSnap = store.getRunSnapshot(created.runId)!;
+      expect(afterSnap.run.status).toBe("failed");
+      expect(afterSnap.run.error).toBe("Interrupted by server restart");
+      expect(afterSnap.steps[0]?.status).toBe("completed");
+      expect(afterSnap.steps[1]?.status).toBe("cancelled");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("allocateRunId generates sequential IDs, seeds from existing runs, and skips collisions", () => {
+    const store = new RunsStore(":memory:");
+    try {
+      expect(store.allocateRunId()).toBe("run-1");
+      expect(store.allocateRunId()).toBe("run-2");
+      expect(store.allocateRunId()).toBe("run-3");
+
+      // Manually insert run-4 so next allocation skips it
+      store.ensureRun("run-4");
+      expect(store.allocateRunId()).toBe("run-5");
+    } finally {
+      store.close();
+    }
+
+    // Seeding from existing numeric-suffixed runs in a legacy DB (e.g. n8n-7)
+    const seeded = new RunsStore(":memory:");
+    try {
+      seeded.ensureRun("n8n-7");
+      seeded.ensureRun("wmill-82c5b56a");
+      expect(seeded.allocateRunId()).toBe("run-8");
+      expect(seeded.allocateRunId()).toBe("run-9");
+    } finally {
+      seeded.close();
+    }
+  });
+});
+
+describe("db/remediation-store", () => {
+  test("tracks a multi-repo run from ingest through plan, remediation stages, and auto-finalization", () => {
+    const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
+    try {
       const updates: RunSnapshot[] = [];
-      const unsubscribe = store.subscribe("n8n-42", (snap) => {
+      const unsubscribe = runsStore.subscribe("n8n-42", (snap) => {
         updates.push(snap);
       });
 
-      store.recordIngest("n8n-42", {
+      remediationStore.recordIngest("n8n-42", {
         source: "wiz-graphql",
         totalFindings: 6,
       });
 
-      store.recordPlans("n8n-42", [
+      remediationStore.recordPlans("n8n-42", [
         makePlan("acme-org/lib-a", "CRITICAL"),
         makePlan("acme-org/lib-b", "HIGH"),
         makePlan("acme-org/lib-c", "HIGH"),
       ]);
 
-      let snap = store.getRunSnapshot("n8n-42")!;
+      let snap = remediationStore.getDashboardRunSnapshot("n8n-42")!;
       expect(snap.run.status).toBe("running");
       expect(snap.run.totalFindings).toBe(6);
       expect(snap.run.totalRepos).toBe(3);
@@ -50,53 +151,53 @@ describe("db/runs-store", () => {
       expect(snap.repos.every((r) => r.status === "pending")).toBe(true);
 
       // Repo 1 succeeds through all stages
-      store.updateRepo("n8n-42", "acme-org/lib-a", {
+      remediationStore.updateRepo("n8n-42", "acme-org/lib-a", {
         status: "preparing",
-        currentStage: "prepare",
+        currentStep: "prepare",
       });
-      store.updateRepo("n8n-42", "acme-org/lib-a", {
+      remediationStore.updateRepo("n8n-42", "acme-org/lib-a", {
         status: "prepared",
         remediationBranch: "fix/vuln-lib-a",
         cacheHit: true,
-        currentStage: "prepare",
+        currentStep: "prepare",
       });
-      store.updateRepo("n8n-42", "acme-org/lib-a", {
+      remediationStore.updateRepo("n8n-42", "acme-org/lib-a", {
         status: "patching",
         attempt: 1,
         maxRetries: 3,
         creditsUsed: 3,
         creditBudget: 30,
-        currentStage: "patch",
+        currentStep: "patch",
       });
-      store.updateRepo("n8n-42", "acme-org/lib-a", {
+      remediationStore.updateRepo("n8n-42", "acme-org/lib-a", {
         status: "completed",
         prUrl: "https://github.com/acme-org/lib-a/pull/10",
         dryRun: false,
-        currentStage: "pr",
+        currentStep: "pr",
         autoFinalize: true,
       });
 
-      snap = store.getRunSnapshot("n8n-42")!;
+      snap = remediationStore.getDashboardRunSnapshot("n8n-42")!;
       expect(snap.run.status).toBe("running");
       expect(snap.run.completedRepos).toBe(1);
 
       // Repo 2 completes as dryRun
-      store.updateRepo("n8n-42", "acme-org/lib-b", {
+      remediationStore.updateRepo("n8n-42", "acme-org/lib-b", {
         status: "completed",
         dryRun: true,
-        currentStage: "pr",
+        currentStep: "pr",
         autoFinalize: true,
       });
 
       // Repo 3 fails after exhausting retries -> all 3 repos terminal -> auto partial_failed
-      store.markRepoFailed("n8n-42", "acme-org/lib-c", {
+      remediationStore.markRepoFailed("n8n-42", "acme-org/lib-c", {
         reason: "Verification failed after 3 attempts",
         attempt: 3,
         creditsUsed: 9,
         creditBudget: 30,
       });
 
-      snap = store.getRunSnapshot("n8n-42")!;
+      snap = remediationStore.getDashboardRunSnapshot("n8n-42")!;
       expect(snap.run.status).toBe("partial_failed");
       expect(snap.run.completedRepos).toBe(2);
       expect(snap.run.failedRepos).toBe(1);
@@ -108,40 +209,42 @@ describe("db/runs-store", () => {
       expect(libC?.lastError).toBe("Verification failed after 3 attempts");
 
       unsubscribe();
-      expect(store.listRuns(10)).toHaveLength(1);
+      expect(runsStore.listRuns(10)).toHaveLength(1);
     } finally {
-      store.close();
+      runsStore.close();
     }
   });
 
   test("finalizeRun handles Phase 1 runs with zero repos or explicit completion", () => {
-    const store = new RunsStore(":memory:");
+    const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
     try {
-      store.recordIngest("n8n-phase1", {
+      remediationStore.recordIngest("n8n-phase1", {
         source: "wiz-graphql",
         totalFindings: 2,
       });
-      store.recordPlans("n8n-phase1", []);
-      store.finalizeRun("n8n-phase1", {
+      remediationStore.recordPlans("n8n-phase1", []);
+      runsStore.finalizeRun("n8n-phase1", {
         message: "Phase 1 analysis complete",
       });
 
-      const snap = store.getRunSnapshot("n8n-phase1")!;
+      const snap = remediationStore.getDashboardRunSnapshot("n8n-phase1")!;
       expect(snap.run.status).toBe("completed");
-      expect(snap.run.currentStage).toBe("done");
+      expect(snap.run.currentStep).toBe("done");
       expect(snap.run.finishedAt).not.toBeNull();
       expect(snap.events.at(-1)?.message).toBe("Phase 1 analysis complete");
     } finally {
-      store.close();
+      runsStore.close();
     }
   });
 
-  test("persists package/CVE details, computes listRunSummaries, and emits to subscribeAll", () => {
-    const store = new RunsStore(":memory:");
+  test("persists package/CVE details, computes listDashboardRuns, and emits to subscribeChanges", () => {
+    const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
     try {
-      const listEvents: number[] = [];
-      const unsubscribeAll = store.subscribeAll((runs) => {
-        listEvents.push(runs.length);
+      const changedIds: string[] = [];
+      const unsubscribeChanges = runsStore.subscribeChanges((runId) => {
+        changedIds.push(runId);
       });
 
       const richPlan: RemediationPlan = {
@@ -189,18 +292,18 @@ describe("db/runs-store", () => {
         ],
       };
 
-      store.recordIngest("n8n-rich", {
+      remediationStore.recordIngest("n8n-rich", {
         source: "wiz-graphql",
         totalFindings: 3,
       });
-      store.recordPlans("n8n-rich", [richPlan]);
-      store.updateRepo("n8n-rich", "acme-org/ux-utilities", {
+      remediationStore.recordPlans("n8n-rich", [richPlan]);
+      remediationStore.updateRepo("n8n-rich", "acme-org/ux-utilities", {
         status: "patching",
-        currentStage: "patch",
+        currentStep: "patch",
       });
 
-      const snap = store.getRunSnapshot("n8n-rich")!;
-      expect(snap.run.runType).toBe("wiz-remediation");
+      const snap = remediationStore.getDashboardRunSnapshot("n8n-rich")!;
+      expect(snap.run.workflowId).toBe("wiz-remediation");
       expect(snap.repos[0]?.consumers).toEqual(["acme-org/web-app-bar"]);
       expect(snap.repos[0]?.rootComponents).toEqual(["@acme-org/ux-utilities"]);
       expect(snap.repos[0]?.packages).toHaveLength(2);
@@ -211,7 +314,7 @@ describe("db/runs-store", () => {
         { name: "CVE-2026-13311", severity: "HIGH" },
       ]);
 
-      const summaries = store.listRunSummaries(10);
+      const summaries = remediationStore.listDashboardRuns(10);
       expect(summaries).toHaveLength(1);
       expect(summaries[0]?.activeRepos).toBe(1);
       expect(summaries[0]?.totalPackages).toBe(2);
@@ -230,114 +333,109 @@ describe("db/runs-store", () => {
         severity: "CRITICAL",
       });
 
-      expect(listEvents.length).toBeGreaterThanOrEqual(3);
-      unsubscribeAll();
+      expect(changedIds.length).toBeGreaterThanOrEqual(3);
+      unsubscribeChanges();
     } finally {
-      store.close();
+      runsStore.close();
     }
   });
 
   test("cancelRun stops a running run, marks non-terminal repos cancelled, and zeroes activeRepos", () => {
-    const store = new RunsStore(":memory:");
+    const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
     try {
-      store.recordIngest("n8n-14", { source: "wiz-graphql", totalFindings: 5 });
-      store.recordPlans("n8n-14", [
+      remediationStore.recordIngest("n8n-14", { source: "wiz-graphql", totalFindings: 5 });
+      remediationStore.recordPlans("n8n-14", [
         makePlan("acme-org/repo-a", "CRITICAL"),
         makePlan("acme-org/repo-b", "HIGH"),
         makePlan("acme-org/repo-c", "HIGH"),
       ]);
-      store.updateRepo("n8n-14", "acme-org/repo-a", { status: "patching", currentStage: "patch" });
-      store.updateRepo("n8n-14", "acme-org/repo-b", { status: "prepared", currentStage: "prepare" });
-      store.markRepoFailed("n8n-14", "acme-org/repo-c", { reason: "Prepare failed", autoFinalize: false });
+      remediationStore.updateRepo("n8n-14", "acme-org/repo-a", {
+        status: "patching",
+        currentStep: "patch",
+      });
+      remediationStore.updateRepo("n8n-14", "acme-org/repo-b", {
+        status: "prepared",
+        currentStep: "prepare",
+      });
+      remediationStore.markRepoFailed("n8n-14", "acme-org/repo-c", {
+        reason: "Prepare failed",
+        autoFinalize: false,
+      });
 
       // Only repo-a (patching) should be active, not repo-b (prepared)
-      const before = store.listRunSummaries(10)[0]!;
+      const before = remediationStore.listDashboardRuns(10)[0]!;
       expect(before.activeRepos).toBe(1);
       expect(before.pendingRepos).toBe(1);
       expect(before.failedRepos).toBe(1);
 
-      const ok = store.cancelRun("n8n-14", { reason: "Stopped in n8n" });
+      const ok = runsStore.cancelRun("n8n-14", { reason: "Stopped in n8n" });
       expect(ok).toBe(true);
 
-      const snap = store.getRunSnapshot("n8n-14")!;
+      const snap = remediationStore.getDashboardRunSnapshot("n8n-14")!;
       expect(snap.run.status).toBe("cancelled");
       expect(snap.run.finishedAt).not.toBeNull();
       expect(snap.repos.find((r) => r.targetRepo === "acme-org/repo-a")?.status).toBe("cancelled");
       expect(snap.repos.find((r) => r.targetRepo === "acme-org/repo-b")?.status).toBe("cancelled");
       expect(snap.repos.find((r) => r.targetRepo === "acme-org/repo-c")?.status).toBe("failed");
 
-      const after = store.listRunSummaries(10)[0]!;
+      const after = remediationStore.listDashboardRuns(10)[0]!;
       expect(after.activeRepos).toBe(0);
     } finally {
-      store.close();
+      runsStore.close();
     }
   });
 
   test("reapStaleRuns finalizes inactive orphaned runs while sparing actively tracked runs", () => {
-    const store = new RunsStore(":memory:");
+    const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
     try {
-      store.recordIngest("n8n-stale", { source: "wiz-graphql", totalFindings: 2 });
-      store.recordPlans("n8n-stale", [
+      remediationStore.recordIngest("n8n-stale", { source: "wiz-graphql", totalFindings: 2 });
+      remediationStore.recordPlans("n8n-stale", [
         makePlan("acme-org/repo-1", "CRITICAL"),
         makePlan("acme-org/repo-2", "HIGH"),
       ]);
-      store.updateRepo("n8n-stale", "acme-org/repo-1", { status: "patching", currentStage: "patch" });
-      store.markRepoFailed("n8n-stale", "acme-org/repo-2", { reason: "Failed earlier", autoFinalize: false });
+      remediationStore.updateRepo("n8n-stale", "acme-org/repo-1", {
+        status: "patching",
+        currentStep: "patch",
+      });
+      remediationStore.markRepoFailed("n8n-stale", "acme-org/repo-2", {
+        reason: "Failed earlier",
+        autoFinalize: false,
+      });
 
-      store.recordIngest("n8n-busy", { source: "wiz-graphql", totalFindings: 1 });
-      store.recordPlans("n8n-busy", [makePlan("acme-org/repo-busy", "HIGH")]);
-      store.updateRepo("n8n-busy", "acme-org/repo-busy", { status: "patching", currentStage: "patch" });
+      remediationStore.recordIngest("n8n-busy", { source: "wiz-graphql", totalFindings: 1 });
+      remediationStore.recordPlans("n8n-busy", [makePlan("acme-org/repo-busy", "HIGH")]);
+      remediationStore.updateRepo("n8n-busy", "acme-org/repo-busy", {
+        status: "patching",
+        currentStep: "patch",
+      });
 
-      const releaseBusy = store.trackRunActivity("n8n-busy");
+      const releaseBusy = runsStore.trackRunActivity("n8n-busy");
       try {
         // Simulate 10 minutes later with 5 minute stale timeout
         const futureNow = Date.now() + 10 * 60_000;
-        const reaped = store.reapStaleRuns(5 * 60_000, undefined, futureNow);
+        const reaped = runsStore.reapStaleRuns(5 * 60_000, undefined, futureNow);
         expect(reaped).toEqual(["n8n-stale"]);
 
-        const staleSnap = store.getRunSnapshot("n8n-stale")!;
+        const staleSnap = remediationStore.getDashboardRunSnapshot("n8n-stale")!;
         expect(staleSnap.run.status).toBe("failed");
         expect(staleSnap.run.finishedAt).not.toBeNull();
         expect(staleSnap.repos.find((r) => r.targetRepo === "acme-org/repo-1")?.status).toBe("cancelled");
 
-        const busySnap = store.getRunSnapshot("n8n-busy")!;
+        const busySnap = remediationStore.getDashboardRunSnapshot("n8n-busy")!;
         expect(busySnap.run.status).toBe("running");
       } finally {
         releaseBusy();
       }
     } finally {
-      store.close();
-    }
-  });
-
-  test("allocateRunId generates sequential IDs, seeds from existing runs, and skips collisions", () => {
-    const store = new RunsStore(":memory:");
-    try {
-      expect(store.allocateRunId()).toBe("run-1");
-      expect(store.allocateRunId()).toBe("run-2");
-      expect(store.allocateRunId()).toBe("run-3");
-
-      // Manually insert run-4 so next allocation skips it
-      store.ensureRun("run-4");
-      expect(store.allocateRunId()).toBe("run-5");
-    } finally {
-      store.close();
-    }
-
-    // Seeding from existing numeric-suffixed runs in a legacy DB (e.g. n8n-7)
-    const seeded = new RunsStore(":memory:");
-    try {
-      seeded.ensureRun("n8n-7");
-      seeded.ensureRun("wmill-82c5b56a");
-      expect(seeded.allocateRunId()).toBe("run-8");
-      expect(seeded.allocateRunId()).toBe("run-9");
-    } finally {
-      seeded.close();
+      runsStore.close();
     }
   });
 
   test("tracks multiple monorepo subdirectory plans independently without overwriting each other", () => {
-    const store = new RunsStore(":memory:");
+    const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
     try {
       const rootNpmPlan: RemediationPlan = {
         ...makePlan("acme-org/demo-monorepo", "HIGH"),
@@ -350,28 +448,28 @@ describe("db/runs-store", () => {
         manifestDir: "services/mock-api",
       };
 
-      store.recordPlans("run-mono", [rootNpmPlan, goSubPlan]);
-      store.updateRepo("run-mono", goSubPlan.targetRepo, {
+      remediationStore.recordPlans("monorepo-1", [rootNpmPlan, goSubPlan]);
+      remediationStore.updateRepo("monorepo-1", "acme-org/demo-monorepo", {
         plan: goSubPlan,
         status: "completed",
-        prUrl: "https://github.com/acme-org/demo-monorepo/pull/10",
+        prUrl: "https://github.com/acme-org/demo-monorepo/pull/99",
+        currentStep: "pr",
       });
 
-      const snap = store.getRunSnapshot("run-mono")!;
+      const snap = remediationStore.getDashboardRunSnapshot("monorepo-1")!;
       expect(snap.repos).toHaveLength(2);
       const rootRow = snap.repos.find(
         (r) => r.targetRepo === "acme-org/demo-monorepo",
       );
-      const goRow = snap.repos.find(
+      const subRow = snap.repos.find(
         (r) => r.targetRepo === "acme-org/demo-monorepo (services/mock-api)",
       );
       expect(rootRow?.status).toBe("pending");
-      expect(goRow?.status).toBe("completed");
-      expect(goRow?.prUrl).toBe(
-        "https://github.com/acme-org/demo-monorepo/pull/10",
-      );
+      expect(rootRow?.prUrl).toBeNull();
+      expect(subRow?.status).toBe("completed");
+      expect(subRow?.prUrl).toBe("https://github.com/acme-org/demo-monorepo/pull/99");
     } finally {
-      store.close();
+      runsStore.close();
     }
   });
 });

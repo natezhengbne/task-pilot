@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { RemediationStore } from "../../src/db/remediation-store.ts";
 import { RunsStore } from "../../src/db/runs-store.ts";
 import type { RemediationPlan } from "../../src/domain/remediation-plan.ts";
 import type { RemediationVerificationResult } from "../../src/domain/remediation.ts";
@@ -42,13 +43,14 @@ const samplePlan: RemediationPlan = {
 describe("http/dashboard", () => {
   test("GET /runs and GET /runs/:runId render HTML without requiring API Bearer token", async () => {
     const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
     try {
-      runsStore.recordIngest("n8n-101", {
+      remediationStore.recordIngest("n8n-101", {
         source: "wiz-graphql",
         totalFindings: 4,
       });
-      runsStore.recordPlans("n8n-101", [samplePlan]);
-      runsStore.updateRepo("n8n-101", "acme-org/shared-utils", {
+      remediationStore.recordPlans("n8n-101", [samplePlan]);
+      remediationStore.updateRepo("n8n-101", "acme-org/shared-utils", {
         status: "patching",
         creditsUsed: 4,
         creditBudget: 30,
@@ -57,6 +59,7 @@ describe("http/dashboard", () => {
       const app = createApp({
         apiToken: "secret-token",
         runsStore,
+        remediationStore,
         enableLogging: false,
       });
 
@@ -75,8 +78,8 @@ describe("http/dashboard", () => {
       expect(listHtml).not.toContain("CVE-2026-102422");
 
       // Also verify generic run type renders cleanly in the table
-      runsStore.recordIngest("generic-1", {
-        runType: "generic",
+      remediationStore.recordIngest("generic-1", {
+        workflowId: "generic",
         source: "manual-webhook",
         totalFindings: 3,
       });
@@ -100,14 +103,15 @@ describe("http/dashboard", () => {
 
   test("GET /runs/:runId/stream pushes initial snapshot, live updates via finalize, and closes on terminal state", async () => {
     const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
     try {
-      runsStore.recordIngest("n8n-live", {
+      remediationStore.recordIngest("n8n-live", {
         source: "wiz-graphql",
         totalFindings: 2,
       });
-      runsStore.recordPlans("n8n-live", [samplePlan]);
+      remediationStore.recordPlans("n8n-live", [samplePlan]);
 
-      const app = createApp({ runsStore, enableLogging: false });
+      const app = createApp({ runsStore, remediationStore, enableLogging: false });
 
       // Start SSE stream while run is still running
       const streamRes = await app.request("/runs/n8n-live/stream");
@@ -151,14 +155,15 @@ describe("http/dashboard", () => {
 
   test("GET /runs/:runId/stream delivers terminal PR failure event before closing SSE stream", async () => {
     const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
     try {
-      runsStore.recordIngest("n8n-pr-fail-sse", {
+      remediationStore.recordIngest("n8n-pr-fail-sse", {
         source: "wiz-graphql",
         totalFindings: 1,
       });
-      runsStore.recordPlans("n8n-pr-fail-sse", [samplePlan]);
+      remediationStore.recordPlans("n8n-pr-fail-sse", [samplePlan]);
 
-      const app = createApp({ runsStore, enableLogging: false });
+      const app = createApp({ runsStore, remediationStore, enableLogging: false });
       const streamRes = await app.request("/runs/n8n-pr-fail-sse/stream");
       expect(streamRes.status).toBe(200);
 
@@ -193,14 +198,15 @@ describe("http/dashboard", () => {
 
   test("GET /runs/stream pushes initial runs list and live updates via SSE", async () => {
     const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
     try {
-      runsStore.recordIngest("n8n-stream-list", {
+      remediationStore.recordIngest("n8n-stream-list", {
         source: "wiz-graphql",
         totalFindings: 1,
       });
-      runsStore.recordPlans("n8n-stream-list", [samplePlan]);
+      remediationStore.recordPlans("n8n-stream-list", [samplePlan]);
 
-      const app = createApp({ runsStore, enableLogging: false });
+      const app = createApp({ runsStore, remediationStore, enableLogging: false });
       const ac = new AbortController();
       const streamRes = await app.request("/runs/stream", {
         signal: ac.signal,
@@ -218,9 +224,9 @@ describe("http/dashboard", () => {
       expect(firstText).toContain("n8n-stream-list");
 
       // Trigger a live repo update and verify the stream pushes immediately
-      runsStore.updateRepo("n8n-stream-list", "acme-org/shared-utils", {
+      remediationStore.updateRepo("n8n-stream-list", "acme-org/shared-utils", {
         status: "patching",
-        currentStage: "patch",
+        currentStep: "patch",
       });
 
       const secondChunk = await reader.read();
@@ -238,14 +244,15 @@ describe("http/dashboard", () => {
 
   test("POST /api/remediation/pr (dryRun) updates repo to completed and auto-finalizes run", async () => {
     const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
     try {
-      runsStore.recordIngest("n8n-dryrun", {
+      remediationStore.recordIngest("n8n-dryrun", {
         source: "wiz-graphql",
         totalFindings: 1,
       });
-      runsStore.recordPlans("n8n-dryrun", [samplePlan]);
+      remediationStore.recordPlans("n8n-dryrun", [samplePlan]);
 
-      const app = createApp({ runsStore, enableLogging: false });
+      const app = createApp({ runsStore, remediationStore, enableLogging: false });
       const prRes = await app.request("/api/remediation/pr", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -260,7 +267,7 @@ describe("http/dashboard", () => {
       });
       expect(prRes.status).toBe(200);
 
-      const snap = runsStore.getRunSnapshot("n8n-dryrun")!;
+      const snap = remediationStore.getDashboardRunSnapshot("n8n-dryrun")!;
       expect(snap.run.status).toBe("completed");
       expect(snap.run.completedRepos).toBe(1);
       expect(snap.repos[0]?.status).toBe("completed");
@@ -272,20 +279,22 @@ describe("http/dashboard", () => {
 
   test("POST /runs/:runId/cancel marks a stuck running run as cancelled without Bearer token", async () => {
     const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
     try {
-      runsStore.recordIngest("n8n-stuck", {
+      remediationStore.recordIngest("n8n-stuck", {
         source: "wiz-graphql",
         totalFindings: 1,
       });
-      runsStore.recordPlans("n8n-stuck", [samplePlan]);
-      runsStore.updateRepo("n8n-stuck", "acme-org/shared-utils", {
+      remediationStore.recordPlans("n8n-stuck", [samplePlan]);
+      remediationStore.updateRepo("n8n-stuck", "acme-org/shared-utils", {
         status: "patching",
-        currentStage: "patch",
+        currentStep: "patch",
       });
 
       const app = createApp({
         apiToken: "secret-token",
         runsStore,
+        remediationStore,
         enableLogging: false,
       });
 
@@ -300,7 +309,7 @@ describe("http/dashboard", () => {
       expect(data.cancelled).toBe(true);
       expect(data.status).toBe("cancelled");
 
-      const snap = runsStore.getRunSnapshot("n8n-stuck")!;
+      const snap = remediationStore.getDashboardRunSnapshot("n8n-stuck")!;
       expect(snap.run.status).toBe("cancelled");
       expect(snap.repos[0]?.status).toBe("cancelled");
     } finally {
@@ -310,6 +319,7 @@ describe("http/dashboard", () => {
 
   test("GET /runs distinguishes completed runs needing PR review from no-PR runs and renders clickable PR links", async () => {
     const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
     try {
       const uxCorePlan: RemediationPlan = {
         ...samplePlan,
@@ -324,32 +334,32 @@ describe("http/dashboard", () => {
       };
 
       // Run 1: shared-core needed no changes, web-app-bar opened a PR
-      runsStore.recordIngest("run-with-pr", {
+      remediationStore.recordIngest("run-with-pr", {
         source: "wiz-graphql",
         totalFindings: 2,
       });
-      runsStore.recordPlans("run-with-pr", [uxCorePlan, opBarPlan]);
-      runsStore.updateRepo("run-with-pr", "acme-org/shared-core", {
+      remediationStore.recordPlans("run-with-pr", [uxCorePlan, opBarPlan]);
+      remediationStore.updateRepo("run-with-pr", "acme-org/shared-core", {
         status: "completed",
       });
-      runsStore.updateRepo("run-with-pr", "acme-org/web-app-bar", {
+      remediationStore.updateRepo("run-with-pr", "acme-org/web-app-bar", {
         status: "completed",
         prUrl: "https://github.com/acme-org/web-app-bar/pull/42",
         autoFinalize: true,
       });
 
       // Run 2: completed with no PR needed
-      runsStore.recordIngest("run-no-pr", {
+      remediationStore.recordIngest("run-no-pr", {
         source: "wiz-graphql",
         totalFindings: 1,
       });
-      runsStore.recordPlans("run-no-pr", [uxCorePlan]);
-      runsStore.updateRepo("run-no-pr", "acme-org/shared-core", {
+      remediationStore.recordPlans("run-no-pr", [uxCorePlan]);
+      remediationStore.updateRepo("run-no-pr", "acme-org/shared-core", {
         status: "completed",
         autoFinalize: true,
       });
 
-      const app = createApp({ runsStore, enableLogging: false });
+      const app = createApp({ runsStore, remediationStore, enableLogging: false });
 
       const listRes = await app.request("/runs");
       expect(listRes.status).toBe(200);

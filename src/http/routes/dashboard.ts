@@ -1,13 +1,15 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import type {
-  RunListItem,
-  RunsStore,
-  RunSnapshot,
-} from "../../db/runs-store.ts";
+import {
+  RemediationStore,
+  type DashboardRunSnapshot,
+  type DashboardRunSummary,
+} from "../../db/remediation-store.ts";
+import type { RunsStore } from "../../db/runs-store.ts";
 
 export interface DashboardRouteDeps {
   runsStore: RunsStore;
+  remediationStore?: RemediationStore;
 }
 
 function escapeHtml(value: string): string {
@@ -19,7 +21,8 @@ function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
-function formatDuration(startedAt: string, finishedAt: string | null): string {
+function formatDuration(startedAt: string | null, finishedAt: string | null): string {
+  if (!startedAt) return "-";
   const start = Date.parse(startedAt);
   const end = finishedAt ? Date.parse(finishedAt) : Date.now();
   if (Number.isNaN(start) || Number.isNaN(end) || end < start) return "-";
@@ -32,6 +35,8 @@ function formatDuration(startedAt: string, finishedAt: string | null): string {
 
 function statusLabel(status: string): string {
   switch (status) {
+    case "queued":
+      return "Queued";
     case "running":
       return "Running";
     case "completed":
@@ -899,13 +904,13 @@ function formatCreditsCell(used: number, budget: number | null): string {
   return "-";
 }
 
-function getRunPrRepos(r: RunListItem): Array<{ targetRepo: string; prUrl: string }> {
+function getRunPrRepos(r: DashboardRunSummary): Array<{ targetRepo: string; prUrl: string }> {
   return (r.repos ?? [])
     .filter((repo): repo is typeof repo & { prUrl: string } => isSafeHttpUrl(repo.prUrl))
     .map((repo) => ({ targetRepo: repo.targetRepo, prUrl: repo.prUrl.trim() }));
 }
 
-function renderRunProgressActivity(r: RunListItem): string {
+function renderRunProgressActivity(r: DashboardRunSummary): string {
   const parts: string[] = [];
   const prRepos = getRunPrRepos(r);
 
@@ -959,7 +964,7 @@ function formatDisplayRunId(runId: string): string {
   return uuidMatch ? `${uuidMatch[1]}${uuidMatch[2]}` : runId;
 }
 
-function renderRunsListRows(runs: RunListItem[]): string {
+function renderRunsListRows(runs: DashboardRunSummary[]): string {
   return runs
     .map((r) => {
       const doneCount = r.completedRepos;
@@ -1003,7 +1008,7 @@ function renderRunsListRows(runs: RunListItem[]): string {
       const runIdTitle = displayRunId !== r.runId ? ` title="${escapeHtml(r.runId)}"` : "";
 
       return `
-        <tr class="run-row" data-href="${href}" data-run-id="${escapeHtml(r.runId)}" data-started-at="${escapeHtml(r.startedAt)}" data-finished-at="${escapeHtml(r.finishedAt ?? "")}">
+        <tr class="run-row" data-href="${href}" data-run-id="${escapeHtml(r.runId)}" data-started-at="${escapeHtml(r.startedAt ?? r.queuedAt)}" data-finished-at="${escapeHtml(r.finishedAt ?? "")}">
           <td><a class="run-id-link mono" href="${href}"${runIdTitle}>${escapeHtml(displayRunId)}</a></td>
           <td><span class="type-pill ${isGeneric ? "type-pill-generic" : ""}">${escapeHtml(runTypeLabel(r.runType))}</span></td>
           <td>
@@ -1030,15 +1035,15 @@ function renderRunsListRows(runs: RunListItem[]): string {
               ? `<span class="pill mono credit-pill">${escapeHtml(formatCreditsCell(r.totalCreditsUsed, r.totalCreditBudget))}</span>`
               : `<span class="mono muted">-</span>`
           }</td>
-          <td class="mono muted" data-role="duration" style="white-space:nowrap">${escapeHtml(formatDuration(r.startedAt, r.finishedAt))}</td>
-          <td class="mono muted" style="white-space:nowrap">${escapeHtml(r.startedAt.replace("T", " ").slice(0, 19))}</td>
+          <td class="mono muted" data-role="duration" style="white-space:nowrap">${escapeHtml(formatDuration(r.startedAt ?? r.queuedAt, r.finishedAt))}</td>
+          <td class="mono muted" style="white-space:nowrap">${escapeHtml((r.startedAt ?? r.queuedAt).replace("T", " ").slice(0, 19))}</td>
           <td class="col-right"><a class="run-detail-link" href="${href}">Details →</a></td>
         </tr>`;
     })
     .join("");
 }
 
-function renderRunsListPage(runs: RunListItem[]): string {
+function renderRunsListPage(runs: DashboardRunSummary[]): string {
   const rows = renderRunsListRows(runs);
   const totalAllCredits = formatCreditValue(
     runs.reduce((sum, r) => sum + (r.totalCreditsUsed ?? 0), 0),
@@ -2146,13 +2151,14 @@ function renderRunDetailPage(runId: string): string {
 export function createDashboardRoute(deps: DashboardRouteDeps): Hono {
   const route = new Hono();
   const { runsStore } = deps;
+  const remediationStore = deps.remediationStore ?? new RemediationStore(runsStore);
 
   /**
    * GET /runs
    * Lists recent runs (SSR + live SSE via /runs/stream).
    */
   route.get("/", (c) => {
-    const runs = runsStore.listRunSummaries(50);
+    const runs = remediationStore.listDashboardRuns(50);
     return c.html(renderRunsListPage(runs));
   });
 
@@ -2187,7 +2193,7 @@ export function createDashboardRoute(deps: DashboardRouteDeps): Hono {
           });
       };
 
-      const sendRuns = (runs: RunListItem[]) => {
+      const sendRuns = (runs: DashboardRunSummary[]) => {
         lastSentUpdatedAt = runs[0]?.updatedAt ?? lastSentUpdatedAt;
         enqueueWrite(async () => {
           await stream.writeSSE({
@@ -2198,12 +2204,12 @@ export function createDashboardRoute(deps: DashboardRouteDeps): Hono {
       };
 
       // Subscribe BEFORE sending/awaiting initial payload so no updates are missed
-      const unsubscribe = runsStore.subscribeAll((runs) => {
-        sendRuns(runs);
+      const unsubscribe = runsStore.subscribeChanges(() => {
+        sendRuns(remediationStore.listDashboardRuns(50));
       });
 
       // Send initial runs list immediately
-      sendRuns(runsStore.listRunSummaries(50));
+      sendRuns(remediationStore.listDashboardRuns(50));
       await writeQueue;
       if (closed) {
         unsubscribe();
@@ -2215,7 +2221,7 @@ export function createDashboardRoute(deps: DashboardRouteDeps): Hono {
         if (closed) return;
         const latest = runsStore.getLatestUpdatedAt();
         if (latest && latest !== lastSentUpdatedAt) {
-          sendRuns(runsStore.listRunSummaries(50));
+          sendRuns(remediationStore.listDashboardRuns(50));
         }
       }, 2_000);
 
@@ -2275,14 +2281,14 @@ export function createDashboardRoute(deps: DashboardRouteDeps): Hono {
           });
       };
 
-      const sendSnapshot = (snapshot: RunSnapshot) => {
+      const sendSnapshot = (snapshot: DashboardRunSnapshot) => {
         lastSentUpdatedAt = snapshot.run.updatedAt;
         enqueueWrite(async () => {
           await stream.writeSSE({
             event: "snapshot",
             data: JSON.stringify(snapshot),
           });
-          if (snapshot.run.status !== "running") {
+          if (snapshot.run.status !== "running" && snapshot.run.status !== "queued") {
             await stream.writeSSE({
               event: "done",
               data: JSON.stringify({ status: snapshot.run.status }),
@@ -2294,11 +2300,13 @@ export function createDashboardRoute(deps: DashboardRouteDeps): Hono {
       };
 
       // Subscribe BEFORE awaiting initial write so no updates are missed
-      const unsubscribe = runsStore.subscribe(runId, (snap) => {
-        sendSnapshot(snap);
+      const unsubscribe = runsStore.subscribeChanges((changedRunId) => {
+        if (changedRunId !== runId) return;
+        const snap = remediationStore.getDashboardRunSnapshot(runId);
+        if (snap) sendSnapshot(snap);
       });
 
-      const initial = runsStore.getRunSnapshot(runId);
+      const initial = remediationStore.getDashboardRunSnapshot(runId);
       if (initial) {
         sendSnapshot(initial);
       } else {
@@ -2320,7 +2328,7 @@ export function createDashboardRoute(deps: DashboardRouteDeps): Hono {
         if (closed) return;
         const latest = runsStore.getRunUpdatedAt(runId);
         if (latest && latest !== lastSentUpdatedAt) {
-          const snap = runsStore.getRunSnapshot(runId);
+          const snap = remediationStore.getDashboardRunSnapshot(runId);
           if (snap) sendSnapshot(snap);
         }
       }, 2_000);

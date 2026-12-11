@@ -1,143 +1,91 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { formatPlanTrackingKey } from "../domain/manifest.ts";
-import type { RemediationPlan } from "../domain/remediation-plan.ts";
 
 export type RunStatus =
+  | "queued"
   | "running"
   | "completed"
   | "partial_failed"
   | "failed"
   | "cancelled";
 
-export type RunType = "wiz-remediation" | "generic" | (string & {});
-
-export type RepoRunStatus =
+export type RunStepStatus =
   | "pending"
-  | "preparing"
-  | "prepared"
-  | "patching"
-  | "verifying"
-  | "creating_pr"
+  | "running"
   | "completed"
   | "failed"
+  | "skipped"
   | "cancelled";
 
-const ACTIVE_REPO_STATUSES = new Set<RepoRunStatus>([
-  "preparing",
-  "patching",
-  "verifying",
-  "creating_pr",
-]);
+export type RunEventStatus = "started" | "succeeded" | "failed" | "info";
 
-const TERMINAL_REPO_STATUSES = new Set<RepoRunStatus>([
+export type TriggerSource =
+  | "ui"
+  | "api"
+  | "cli"
+  | "schedule"
+  | "external"
+  | (string & {});
+
+const TERMINAL_RUN_STATUSES = new Set<RunStatus>([
   "completed",
+  "partial_failed",
   "failed",
   "cancelled",
 ]);
 
-export function isActiveRepoStatus(status: RepoRunStatus): boolean {
-  return ACTIVE_REPO_STATUSES.has(status);
+const TERMINAL_STEP_STATUSES = new Set<RunStepStatus>([
+  "completed",
+  "failed",
+  "skipped",
+  "cancelled",
+]);
+
+export function isTerminalRunStatus(status: RunStatus): boolean {
+  return TERMINAL_RUN_STATUSES.has(status);
 }
 
-export function isTerminalRepoStatus(status: RepoRunStatus): boolean {
-  return TERMINAL_REPO_STATUSES.has(status);
-}
-
-export type RunStage =
-  | "ingest"
-  | "plan"
-  | "prepare"
-  | "patch"
-  | "verify"
-  | "pr"
-  | "finalize";
-
-export type RunEventStatus = "started" | "succeeded" | "failed" | "info";
-
-export interface StoredPackageDetail {
-  component: string;
-  version: string;
-  fixVersion: string | null;
-  severity: string;
-  upgradeKind: string;
-  strategy: string;
-  cves: string[];
-  cveDetails: { name: string; severity: string }[];
+export function isTerminalStepStatus(status: RunStepStatus): boolean {
+  return TERMINAL_STEP_STATUSES.has(status);
 }
 
 export interface RunRecord {
   runId: string;
-  runType: RunType;
-  source: string | null;
-  phase: string | null;
+  workflowId: string;
+  triggerSource: TriggerSource;
+  params: Record<string, unknown>;
   status: RunStatus;
-  currentStage: string | null;
-  totalFindings: number;
-  totalRepos: number;
-  completedRepos: number;
-  failedRepos: number;
+  currentStep: string | null;
+  summary: Record<string, unknown>;
   error: string | null;
-  startedAt: string;
-  updatedAt: string;
-  finishedAt: string | null;
-}
-
-export interface RunActiveRepoSummary {
-  targetRepo: string;
-  status: RepoRunStatus;
-  maxSeverity: string;
-  packageCount: number;
-  cveCount: number;
-  packagesPreview: string[];
-}
-
-export interface RunListItem extends RunRecord {
-  activeRepos: number;
-  pendingRepos: number;
-  totalPackages: number;
-  totalCves: number;
-  totalCreditsUsed: number;
-  totalCreditBudget: number | null;
-  severityCounts: Record<string, number>;
-  activeTargets: RunActiveRepoSummary[];
-  repos: RunRepoRecord[];
-}
-
-export interface RunRepoRecord {
-  runId: string;
-  targetRepo: string;
-  branch: string;
-  remediationBranch: string | null;
-  ownership: string;
-  maxSeverity: string;
-  packageCount: number;
-  cveCount: number;
-  findingCount: number;
-  consumers: string[];
-  rootComponents: string[];
-  packages: StoredPackageDetail[];
-  status: RepoRunStatus;
-  attempt: number;
-  maxRetries: number | null;
-  creditsUsed: number;
-  creditBudget: number | null;
-  cacheHit: boolean | null;
-  dryRun: boolean | null;
-  prUrl: string | null;
-  reportPath: string | null;
-  lastError: string | null;
+  parentRunId: string | null;
+  queuedAt: string;
   startedAt: string | null;
   updatedAt: string;
   finishedAt: string | null;
 }
 
+export interface RunStepRecord {
+  runId: string;
+  stepId: string;
+  seq: number;
+  name: string;
+  status: RunStepStatus;
+  attempt: number;
+  output: unknown;
+  error: string | null;
+  durationMs: number | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  updatedAt: string;
+}
+
 export interface RunEventRecord {
   id: number;
   runId: string;
-  targetRepo: string | null;
-  stage: RunStage;
+  scope: string | null;
+  stepId: string;
   status: RunEventStatus;
   attempt: number | null;
   durationMs: number | null;
@@ -147,105 +95,113 @@ export interface RunEventRecord {
 
 export interface RunSnapshot {
   run: RunRecord;
-  repos: RunRepoRecord[];
+  steps: RunStepRecord[];
   events: RunEventRecord[];
 }
 
+export type RunChangeListener = (runId: string) => void;
 export type RunSnapshotListener = (snapshot: RunSnapshot) => void;
-export type RunsListListener = (runs: RunListItem[]) => void;
 
 export interface EnsureRunOptions {
-  runType?: RunType | null;
-  source?: string | null;
-  phase?: string | null;
-  currentStage?: string | null;
+  workflowId?: string | null;
+  triggerSource?: TriggerSource | null;
+  params?: Record<string, unknown>;
+  status?: RunStatus;
+  currentStep?: string | null;
+  summary?: Record<string, unknown>;
+  parentRunId?: string | null;
 }
 
-export interface UpdateRepoPatch {
-  plan?: RemediationPlan;
-  branch?: string;
-  remediationBranch?: string | null;
-  ownership?: string;
-  maxSeverity?: string;
-  packageCount?: number;
-  cveCount?: number;
-  findingCount?: number;
-  status?: RepoRunStatus;
+export interface CreateRunInput {
+  runId?: string;
+  runIdPrefix?: string;
+  workflowId: string;
+  triggerSource?: TriggerSource;
+  params?: Record<string, unknown>;
+  status?: RunStatus;
+  currentStep?: string | null;
+  summary?: Record<string, unknown>;
+  parentRunId?: string | null;
+}
+
+export interface UpsertStepInput {
+  stepId: string;
+  seq?: number;
+  name?: string;
+  status?: RunStepStatus;
   attempt?: number;
-  maxRetries?: number | null;
-  creditsUsed?: number;
-  creditBudget?: number | null;
-  cacheHit?: boolean | null;
-  dryRun?: boolean | null;
-  prUrl?: string | null;
-  reportPath?: string | null;
-  lastError?: string | null;
+  output?: unknown;
+  error?: string | null;
   clearError?: boolean;
-  currentStage?: string;
-  autoFinalize?: boolean;
-  /** Optional event recorded atomically in the same transaction before emitting SSE snapshots. */
-  event?: RecordEventInput;
+  durationMs?: number | null;
 }
 
 export interface RecordEventInput {
-  targetRepo?: string | null;
-  stage: RunStage;
+  scope?: string | null;
+  stepId: string;
   status: RunEventStatus;
   attempt?: number | null;
   durationMs?: number | null;
   message: string;
 }
 
-interface RawRunRow {
-  run_id: string;
-  run_type: string | null;
-  source: string | null;
-  phase: string | null;
-  status: string;
-  current_stage: string | null;
-  total_findings: number;
-  total_repos: number;
-  completed_repos: number;
-  failed_repos: number;
-  error: string | null;
-  started_at: string;
-  updated_at: string;
-  finished_at: string | null;
+export interface FinalizeHookContext {
+  runId: string;
+  ts: string;
+  requestedStatus?: RunStatus;
+  error?: string | null;
+  message?: string;
+  cancelIncomplete: boolean;
+  reason: string;
+  isReap?: boolean;
 }
 
-interface RawRepoRow {
+export interface FinalizeHookResult {
+  inferredStatus?: RunStatus;
+  summaryPatch?: Record<string, unknown>;
+  defaultMessage?: string;
+}
+
+export type RunFinalizeHook = (
+  ctx: FinalizeHookContext,
+) => FinalizeHookResult | void;
+
+interface RawRunRow {
   run_id: string;
-  target_repo: string;
-  branch: string;
-  remediation_branch: string | null;
-  ownership: string;
-  max_severity: string;
-  package_count: number;
-  cve_count: number;
-  finding_count: number;
-  consumers_json: string | null;
-  root_components_json: string | null;
-  packages_json: string | null;
+  workflow_id: string;
+  trigger_source: string;
+  params_json: string | null;
   status: string;
-  attempt: number;
-  max_retries: number | null;
-  credits_used: number;
-  credit_budget: number | null;
-  cache_hit: number | null;
-  dry_run: number | null;
-  pr_url: string | null;
-  report_path: string | null;
-  last_error: string | null;
+  current_step: string | null;
+  summary_json: string | null;
+  error: string | null;
+  parent_run_id: string | null;
+  queued_at: string;
   started_at: string | null;
   updated_at: string;
   finished_at: string | null;
 }
 
+interface RawStepRow {
+  run_id: string;
+  step_id: string;
+  seq: number;
+  name: string;
+  status: string;
+  attempt: number;
+  output_json: string | null;
+  error: string | null;
+  duration_ms: number | null;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string;
+}
+
 interface RawEventRow {
   id: number;
   run_id: string;
-  target_repo: string | null;
-  stage: string;
+  scope: string | null;
+  step_id: string;
   status: string;
   attempt: number | null;
   duration_ms: number | null;
@@ -255,95 +211,64 @@ interface RawEventRow {
 
 const DEFAULT_DB_PATH = resolve(process.cwd(), ".runs", "task-pilot.sqlite");
 
-function nowIso(): string {
+export function nowIso(): string {
   return new Date().toISOString();
 }
 
-function inferRunType(
-  explicit: string | null | undefined,
-  source: string | null | undefined,
-  totalRepos = 0,
-): RunType {
-  if (explicit && explicit.trim()) return explicit.trim();
-  const s = (source ?? "").toLowerCase();
-  if (s.includes("wiz") || s.includes("remediation") || totalRepos > 0) {
-    return "wiz-remediation";
-  }
-  return "generic";
-}
-
-function safeParseJsonArray<T>(raw: string | null | undefined): T[] {
-  if (!raw) return [];
+function safeParseJsonObject(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
   try {
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as T[]) : [];
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return {};
   } catch {
-    return [];
+    return {};
   }
 }
 
-function serializePlanPackages(plan: RemediationPlan): StoredPackageDetail[] {
-  return (plan.packages ?? []).map((p) => ({
-    component: p.component,
-    version: p.version,
-    fixVersion: p.fixVersion ?? null,
-    severity: p.severity,
-    upgradeKind: p.upgradeKind,
-    strategy: p.strategy,
-    cves: p.cves ?? [],
-    cveDetails:
-      p.cveDetails && p.cveDetails.length > 0
-        ? p.cveDetails.map((c) => ({ name: c.name, severity: c.severity }))
-        : (p.cves ?? []).map((name) => ({ name, severity: p.severity })),
-  }));
+function safeParseJsonValue(raw: string | null | undefined): unknown {
+  if (raw === null || raw === undefined) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
 }
 
 function mapRunRow(row: RawRunRow): RunRecord {
   return {
     runId: row.run_id,
-    runType: inferRunType(row.run_type, row.source, row.total_repos),
-    source: row.source,
-    phase: row.phase,
+    workflowId: row.workflow_id || "generic",
+    triggerSource: row.trigger_source || "api",
+    params: safeParseJsonObject(row.params_json),
     status: row.status as RunStatus,
-    currentStage: row.current_stage,
-    totalFindings: row.total_findings,
-    totalRepos: row.total_repos,
-    completedRepos: row.completed_repos,
-    failedRepos: row.failed_repos,
+    currentStep: row.current_step,
+    summary: safeParseJsonObject(row.summary_json),
     error: row.error,
+    parentRunId: row.parent_run_id,
+    queuedAt: row.queued_at,
     startedAt: row.started_at,
     updatedAt: row.updated_at,
     finishedAt: row.finished_at,
   };
 }
 
-function mapRepoRow(row: RawRepoRow): RunRepoRecord {
+function mapStepRow(row: RawStepRow): RunStepRecord {
   return {
     runId: row.run_id,
-    targetRepo: row.target_repo,
-    branch: row.branch,
-    remediationBranch: row.remediation_branch,
-    ownership: row.ownership,
-    maxSeverity: row.max_severity,
-    packageCount: row.package_count,
-    cveCount: row.cve_count,
-    findingCount: row.finding_count,
-    consumers: safeParseJsonArray<string>(row.consumers_json),
-    rootComponents: safeParseJsonArray<string>(row.root_components_json),
-    packages: safeParseJsonArray<StoredPackageDetail>(row.packages_json),
-    status: row.status as RepoRunStatus,
+    stepId: row.step_id,
+    seq: row.seq,
+    name: row.name,
+    status: row.status as RunStepStatus,
     attempt: row.attempt,
-    maxRetries: row.max_retries,
-    creditsUsed: row.credits_used,
-    creditBudget: row.credit_budget,
-    cacheHit: row.cache_hit === null ? null : row.cache_hit === 1,
-    dryRun: row.dry_run === null ? null : row.dry_run === 1,
-    prUrl: row.pr_url,
-    reportPath: row.report_path,
-    lastError: row.last_error,
+    output: safeParseJsonValue(row.output_json),
+    error: row.error,
+    durationMs: row.duration_ms,
     startedAt: row.started_at,
-    updatedAt: row.updated_at,
     finishedAt: row.finished_at,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -351,8 +276,8 @@ function mapEventRow(row: RawEventRow): RunEventRecord {
   return {
     id: row.id,
     runId: row.run_id,
-    targetRepo: row.target_repo,
-    stage: row.stage as RunStage,
+    scope: row.scope,
+    stepId: row.step_id,
     status: row.status as RunEventStatus,
     attempt: row.attempt,
     durationMs: row.duration_ms,
@@ -361,10 +286,16 @@ function mapEventRow(row: RawEventRow): RunEventRecord {
   };
 }
 
+/**
+ * Business-agnostic run ledger backed by SQLite.
+ * Manages `runs`, `run_steps`, `run_events`, `run_sequences`, SSE subscriptions,
+ * activity tracking, and AbortController-based cancellation.
+ */
 export class RunsStore {
   private readonly db: Database;
-  private readonly listeners = new Map<string, Set<RunSnapshotListener>>();
-  private readonly allListeners = new Set<RunsListListener>();
+  private readonly snapshotListeners = new Map<string, Set<RunSnapshotListener>>();
+  private readonly changeListeners = new Set<RunChangeListener>();
+  private readonly finalizeHooks = new Set<RunFinalizeHook>();
   private readonly activeRunCounts = new Map<string, number>();
   private readonly runControllers = new Map<string, Set<AbortController>>();
 
@@ -380,69 +311,50 @@ export class RunsStore {
     this.initSchema();
   }
 
-  private ensureColumn(table: string, column: string, definition: string): void {
-    const cols = this.db.query(`PRAGMA table_info(${table})`).all() as Array<{
-      name: string;
-    }>;
-    if (!cols.some((c) => c.name === column)) {
-      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
-    }
+  getDatabase(): Database {
+    return this.db;
   }
 
   private initSchema(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS runs (
         run_id TEXT PRIMARY KEY,
-        run_type TEXT,
-        source TEXT,
-        phase TEXT,
+        workflow_id TEXT NOT NULL DEFAULT 'generic',
+        trigger_source TEXT NOT NULL DEFAULT 'api',
+        params_json TEXT NOT NULL DEFAULT '{}',
         status TEXT NOT NULL DEFAULT 'running',
-        current_stage TEXT,
-        total_findings INTEGER NOT NULL DEFAULT 0,
-        total_repos INTEGER NOT NULL DEFAULT 0,
-        completed_repos INTEGER NOT NULL DEFAULT 0,
-        failed_repos INTEGER NOT NULL DEFAULT 0,
+        current_step TEXT,
+        summary_json TEXT NOT NULL DEFAULT '{}',
         error TEXT,
-        started_at TEXT NOT NULL,
+        parent_run_id TEXT,
+        queued_at TEXT NOT NULL,
+        started_at TEXT,
         updated_at TEXT NOT NULL,
         finished_at TEXT
       );
 
-      CREATE TABLE IF NOT EXISTS run_repos (
+      CREATE TABLE IF NOT EXISTS run_steps (
         run_id TEXT NOT NULL,
-        target_repo TEXT NOT NULL,
-        branch TEXT NOT NULL DEFAULT 'main',
-        remediation_branch TEXT,
-        ownership TEXT NOT NULL DEFAULT 'consumer-repo',
-        max_severity TEXT NOT NULL DEFAULT 'UNKNOWN',
-        package_count INTEGER NOT NULL DEFAULT 0,
-        cve_count INTEGER NOT NULL DEFAULT 0,
-        finding_count INTEGER NOT NULL DEFAULT 0,
-        consumers_json TEXT,
-        root_components_json TEXT,
-        packages_json TEXT,
+        step_id TEXT NOT NULL,
+        seq INTEGER NOT NULL DEFAULT 0,
+        name TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending',
         attempt INTEGER NOT NULL DEFAULT 0,
-        max_retries INTEGER,
-        credits_used REAL NOT NULL DEFAULT 0,
-        credit_budget INTEGER,
-        cache_hit INTEGER,
-        dry_run INTEGER,
-        pr_url TEXT,
-        report_path TEXT,
-        last_error TEXT,
+        output_json TEXT,
+        error TEXT,
+        duration_ms INTEGER,
         started_at TEXT,
-        updated_at TEXT NOT NULL,
         finished_at TEXT,
-        PRIMARY KEY (run_id, target_repo),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, step_id),
         FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
       );
 
       CREATE TABLE IF NOT EXISTS run_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         run_id TEXT NOT NULL,
-        target_repo TEXT,
-        stage TEXT NOT NULL,
+        scope TEXT,
+        step_id TEXT NOT NULL,
         status TEXT NOT NULL,
         attempt INTEGER,
         duration_ms INTEGER,
@@ -457,14 +369,17 @@ export class RunsStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_runs_updated_at ON runs(updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_runs_status_queued ON runs(status, queued_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_run_steps_run_seq ON run_steps(run_id, seq ASC);
       CREATE INDEX IF NOT EXISTS idx_run_events_run_id ON run_events(run_id, id ASC);
     `);
+  }
 
-    // Forward-compatible migrations for existing SQLite databases
-    this.ensureColumn("runs", "run_type", "TEXT");
-    this.ensureColumn("run_repos", "consumers_json", "TEXT");
-    this.ensureColumn("run_repos", "root_components_json", "TEXT");
-    this.ensureColumn("run_repos", "packages_json", "TEXT");
+  registerFinalizeHook(hook: RunFinalizeHook): () => void {
+    this.finalizeHooks.add(hook);
+    return () => {
+      this.finalizeHooks.delete(hook);
+    };
   }
 
   /**
@@ -483,7 +398,6 @@ export class RunsStore {
 
       let current = existingSeq?.value ?? 0;
       if (!existingSeq) {
-        // Seed from any existing numeric-suffixed run_ids (e.g. run-3, n8n-7) so we never collide
         const existingRows = this.db
           .query("SELECT run_id FROM runs")
           .all() as Array<{ run_id: string }>;
@@ -523,8 +437,9 @@ export class RunsStore {
   }
 
   close(): void {
-    this.listeners.clear();
-    this.allListeners.clear();
+    this.snapshotListeners.clear();
+    this.changeListeners.clear();
+    this.finalizeHooks.clear();
     this.activeRunCounts.clear();
     for (const controllers of this.runControllers.values()) {
       for (const ctrl of controllers) {
@@ -537,9 +452,6 @@ export class RunsStore {
     this.db.close();
   }
 
-  /**
-   * Returns true if the given run has already been marked `cancelled` in SQLite.
-   */
   isRunCancelled(runId: string): boolean {
     const row = this.db
       .query("SELECT status FROM runs WHERE run_id = ?")
@@ -547,13 +459,6 @@ export class RunsStore {
     return row?.status === "cancelled";
   }
 
-  /**
-   * Registers an AbortController for an in-flight request belonging to `runId`.
-   * The returned `signal` aborts when either:
-   * - `cancelRun(runId)` / `abortRunControllers(runId)` is called,
-   * - the run is already marked `cancelled` in SQLite, or
-   * - the optional upstream HTTP `requestSignal` aborts (e.g. Dagu / client disconnect).
-   */
   createRunAbortSignal(
     runId: string,
     requestSignal?: AbortSignal,
@@ -609,10 +514,6 @@ export class RunsStore {
     };
   }
 
-  /**
-   * Aborts all in-flight AbortControllers registered for `runId`.
-   * Returns the number of active controllers that were aborted.
-   */
   abortRunControllers(runId: string, reason = "Run cancelled"): number {
     const controllers = this.runControllers.get(runId);
     if (!controllers || controllers.size === 0) return 0;
@@ -632,11 +533,6 @@ export class RunsStore {
     return abortedCount;
   }
 
-  /**
-   * Marks a run as having an active in-flight HTTP request on this server
-   * so the stale-run reaper will never prematurely finalize it while a long
-   * operation (e.g. Copilot patch, npm install, verify) is executing.
-   */
   trackRunActivity(runId: string): () => void {
     const prev = this.activeRunCounts.get(runId) ?? 0;
     this.activeRunCounts.set(runId, prev + 1);
@@ -658,31 +554,31 @@ export class RunsStore {
   }
 
   subscribe(runId: string, listener: RunSnapshotListener): () => void {
-    let set = this.listeners.get(runId);
+    let set = this.snapshotListeners.get(runId);
     if (!set) {
       set = new Set();
-      this.listeners.set(runId, set);
+      this.snapshotListeners.set(runId, set);
     }
     set.add(listener);
     return () => {
-      const current = this.listeners.get(runId);
+      const current = this.snapshotListeners.get(runId);
       if (!current) return;
       current.delete(listener);
       if (current.size === 0) {
-        this.listeners.delete(runId);
+        this.snapshotListeners.delete(runId);
       }
     };
   }
 
-  subscribeAll(listener: RunsListListener): () => void {
-    this.allListeners.add(listener);
+  subscribeChanges(listener: RunChangeListener): () => void {
+    this.changeListeners.add(listener);
     return () => {
-      this.allListeners.delete(listener);
+      this.changeListeners.delete(listener);
     };
   }
 
-  private emit(runId: string): void {
-    const set = this.listeners.get(runId);
+  notifyRunChanged(runId: string): void {
+    const set = this.snapshotListeners.get(runId);
     if (set && set.size > 0) {
       const snapshot = this.getRunSnapshot(runId);
       if (snapshot) {
@@ -696,11 +592,10 @@ export class RunsStore {
       }
     }
 
-    if (this.allListeners.size > 0) {
-      const summaries = this.listRunSummaries(50);
-      for (const listener of this.allListeners) {
+    if (this.changeListeners.size > 0) {
+      for (const listener of this.changeListeners) {
         try {
-          listener(summaries);
+          listener(runId);
         } catch {
           // Ignore broken subscriber callbacks
         }
@@ -708,353 +603,351 @@ export class RunsStore {
     }
   }
 
-  ensureRun(runId: string, opts: EnsureRunOptions = {}): void {
+  createRun(input: CreateRunInput): RunRecord {
+    const runId = input.runId?.trim() || this.allocateRunId(input.runIdPrefix || "run");
     const ts = nowIso();
-    const inferredType =
-      opts.runType ??
-      (opts.source ? inferRunType(null, opts.source) : null);
+    const status: RunStatus = input.status ?? "queued";
+    const startedAt = status === "running" ? ts : null;
+
     this.db
       .query(
-        `INSERT INTO runs (run_id, run_type, source, phase, status, current_stage, started_at, updated_at)
-         VALUES (?, ?, ?, ?, 'running', ?, ?, ?)
-         ON CONFLICT(run_id) DO UPDATE SET
-           run_type = COALESCE(excluded.run_type, runs.run_type),
-           source = COALESCE(excluded.source, runs.source),
-           phase = COALESCE(excluded.phase, runs.phase),
-           current_stage = COALESCE(excluded.current_stage, runs.current_stage),
-           updated_at = excluded.updated_at`,
+        `INSERT INTO runs (
+           run_id, workflow_id, trigger_source, params_json, status,
+           current_step, summary_json, parent_run_id, queued_at, started_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         runId,
-        inferredType,
-        opts.source ?? null,
-        opts.phase ?? null,
-        opts.currentStage ?? null,
+        input.workflowId.trim() || "generic",
+        input.triggerSource ?? "api",
+        JSON.stringify(input.params ?? {}),
+        status,
+        input.currentStep ?? null,
+        JSON.stringify(input.summary ?? {}),
+        input.parentRunId ?? null,
         ts,
+        startedAt,
         ts,
       );
+
+    this.notifyRunChanged(runId);
+    return this.getRun(runId)!;
   }
 
-  recordIngest(
+  ensureRunInTx(
     runId: string,
-    info: {
-      source: string;
-      runType?: RunType;
-      totalFindings: number;
-      phase?: string | null;
-      durationMs?: number;
-    },
+    opts: EnsureRunOptions = {},
+    ts: string = nowIso(),
   ): void {
-    const ts = nowIso();
-    const runType = inferRunType(info.runType, info.source);
-    this.ensureRun(runId, {
-      runType,
-      source: info.source,
-      phase: info.phase ?? null,
-      currentStage: "ingest",
-    });
+    const existing = this.db
+      .query("SELECT run_id, workflow_id, summary_json FROM runs WHERE run_id = ?")
+      .get(runId) as {
+      run_id: string;
+      workflow_id: string;
+      summary_json: string | null;
+    } | null;
+
+    if (!existing) {
+      const status: RunStatus = opts.status ?? "running";
+      const startedAt = status === "queued" ? null : ts;
+      this.db
+        .query(
+          `INSERT INTO runs (
+             run_id, workflow_id, trigger_source, params_json, status,
+             current_step, summary_json, parent_run_id, queued_at, started_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          runId,
+          opts.workflowId?.trim() || "generic",
+          opts.triggerSource?.trim() || "api",
+          JSON.stringify(opts.params ?? {}),
+          status,
+          opts.currentStep ?? null,
+          JSON.stringify(opts.summary ?? {}),
+          opts.parentRunId ?? null,
+          ts,
+          startedAt,
+          ts,
+        );
+      return;
+    }
+
+    const mergedSummary = opts.summary
+      ? JSON.stringify({
+          ...safeParseJsonObject(existing.summary_json),
+          ...opts.summary,
+        })
+      : existing.summary_json ?? "{}";
+
+    const nextWorkflowId =
+      opts.workflowId?.trim() &&
+      (existing.workflow_id === "generic" || !existing.workflow_id)
+        ? opts.workflowId.trim()
+        : opts.workflowId?.trim() || existing.workflow_id;
+
     this.db
       .query(
         `UPDATE runs
-         SET run_type = COALESCE(?, run_type), source = ?, total_findings = ?, current_stage = 'ingest', status = 'running', finished_at = NULL, updated_at = ?
+         SET workflow_id = ?,
+             trigger_source = COALESCE(?, trigger_source),
+             params_json = COALESCE(?, params_json),
+             current_step = COALESCE(?, current_step),
+             summary_json = ?,
+             updated_at = ?
          WHERE run_id = ?`,
       )
-      .run(runType, info.source, info.totalFindings, ts, runId);
-
-    this.insertEventRow(runId, {
-      stage: "ingest",
-      status: "succeeded",
-      durationMs: info.durationMs ?? null,
-      message: `Ingested ${info.totalFindings} finding(s) from ${info.source}`,
-    });
-    this.emit(runId);
+      .run(
+        nextWorkflowId,
+        opts.triggerSource?.trim() || null,
+        opts.params ? JSON.stringify(opts.params) : null,
+        opts.currentStep ?? null,
+        mergedSummary,
+        ts,
+        runId,
+      );
   }
 
-  recordPlans(
-    runId: string,
-    plans: RemediationPlan[],
-    opts: { durationMs?: number } = {},
-  ): void {
-    const ts = nowIso();
-    this.ensureRun(runId, {
-      runType: "wiz-remediation",
-      currentStage: "plan",
-    });
+  ensureRun(runId: string, opts: EnsureRunOptions = {}): void {
+    this.ensureRunInTx(runId, opts);
+  }
 
-    const upsertRepo = this.db.query(
-      `INSERT INTO run_repos (
-         run_id, target_repo, branch, ownership, max_severity,
-         package_count, cve_count, finding_count,
-         consumers_json, root_components_json, packages_json,
-         status, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-       ON CONFLICT(run_id, target_repo) DO UPDATE SET
-         branch = excluded.branch,
-         ownership = excluded.ownership,
-         max_severity = excluded.max_severity,
-         package_count = excluded.package_count,
-         cve_count = excluded.cve_count,
-         finding_count = excluded.finding_count,
-         consumers_json = excluded.consumers_json,
-         root_components_json = excluded.root_components_json,
-         packages_json = excluded.packages_json,
-         updated_at = excluded.updated_at`,
+  markRunStarted(runId: string, currentStep?: string | null): void {
+    const ts = nowIso();
+    this.db
+      .query(
+        `UPDATE runs
+         SET status = 'running',
+             current_step = COALESCE(?, current_step),
+             started_at = COALESCE(started_at, ?),
+             finished_at = NULL,
+             updated_at = ?
+         WHERE run_id = ?`,
+      )
+      .run(currentStep ?? null, ts, ts, runId);
+    this.notifyRunChanged(runId);
+  }
+
+  mergeSummaryInTx(
+    runId: string,
+    patch: Record<string, unknown>,
+    opts: {
+      workflowId?: string | null;
+      status?: RunStatus;
+      currentStep?: string | null;
+      error?: string | null;
+      finishedAt?: string | null;
+      clearFinishedAt?: boolean;
+      ts?: string;
+    } = {},
+  ): void {
+    const ts = opts.ts ?? nowIso();
+    this.ensureRunInTx(
+      runId,
+      {
+        workflowId: opts.workflowId,
+        currentStep: opts.currentStep,
+      },
+      ts,
     );
 
-    const tx = this.db.transaction(() => {
-      for (const plan of plans) {
-        upsertRepo.run(
-          runId,
-          formatPlanTrackingKey(plan),
-          plan.branch || "main",
-          plan.ownership,
-          plan.maxSeverity,
-          plan.packageCount,
-          plan.cveCount,
-          plan.findingCount,
-          JSON.stringify(plan.consumers ?? []),
-          JSON.stringify(plan.rootComponents ?? []),
-          JSON.stringify(serializePlanPackages(plan)),
-          ts,
-        );
-      }
-      this.recomputeRunCounts(runId, ts, "plan", false);
-      this.insertEventRow(runId, {
-        stage: "plan",
-        status: "succeeded",
-        durationMs: opts.durationMs ?? null,
-        message:
-          plans.length > 0
-            ? `Planned ${plans.length} target repo(s): ${plans.map((p) => p.targetRepo).join(", ")}`
-            : "Planned 0 target repos (no remediable findings)",
-      });
-    });
+    const row = this.db
+      .query("SELECT summary_json, status, finished_at FROM runs WHERE run_id = ?")
+      .get(runId) as {
+      summary_json: string | null;
+      status: string;
+      finished_at: string | null;
+    } | null;
+    const merged = {
+      ...safeParseJsonObject(row?.summary_json),
+      ...patch,
+    };
 
-    tx();
-    this.emit(runId);
+    const nextStatus = opts.status ?? (row?.status as RunStatus | undefined) ?? "running";
+    const nextFinishedAt = opts.clearFinishedAt
+      ? null
+      : opts.finishedAt !== undefined
+        ? opts.finishedAt
+        : isTerminalRunStatus(nextStatus)
+          ? (row?.finished_at ?? ts)
+          : (row?.finished_at ?? null);
+
+    this.db
+      .query(
+        `UPDATE runs
+         SET summary_json = ?,
+             status = ?,
+             current_step = COALESCE(?, current_step),
+             error = COALESCE(?, error),
+             started_at = COALESCE(started_at, CASE WHEN ? = 'running' THEN ? ELSE NULL END),
+             finished_at = ?,
+             updated_at = ?
+         WHERE run_id = ?`,
+      )
+      .run(
+        JSON.stringify(merged),
+        nextStatus,
+        opts.currentStep ?? null,
+        opts.error ?? null,
+        nextStatus,
+        ts,
+        nextFinishedAt,
+        ts,
+        runId,
+      );
   }
 
-  updateRepo(runId: string, targetRepo: string, patch: UpdateRepoPatch): void {
-    const resolvedRepo = patch.plan ? formatPlanTrackingKey(patch.plan) : targetRepo;
-    targetRepo = resolvedRepo;
+  updateSummary(
+    runId: string,
+    patch: Record<string, unknown>,
+    opts: {
+      workflowId?: string | null;
+      status?: RunStatus;
+      currentStep?: string | null;
+      error?: string | null;
+    } = {},
+  ): void {
     const ts = nowIso();
-    const tx = this.db.transaction(() => {
-      this.ensureRun(runId, {
-        runType: patch.plan ? "wiz-remediation" : undefined,
-        currentStage: patch.currentStage,
-      });
+    this.db.transaction(() => {
+      this.mergeSummaryInTx(runId, patch, { ...opts, ts });
+    })();
+    this.notifyRunChanged(runId);
+  }
+
+  upsertStep(runId: string, input: UpsertStepInput): void {
+    const ts = nowIso();
+    this.db.transaction(() => {
+      this.ensureRunInTx(runId, { currentStep: input.stepId }, ts);
 
       const existing = this.db
-        .query("SELECT * FROM run_repos WHERE run_id = ? AND target_repo = ?")
-        .get(runId, targetRepo) as RawRepoRow | null;
+        .query("SELECT * FROM run_steps WHERE run_id = ? AND step_id = ?")
+        .get(runId, input.stepId) as RawStepRow | null;
 
-      const plan = patch.plan;
-      const consumersJson = plan
-        ? JSON.stringify(plan.consumers ?? [])
-        : (existing?.consumers_json ?? null);
-      const rootComponentsJson = plan
-        ? JSON.stringify(plan.rootComponents ?? [])
-        : (existing?.root_components_json ?? null);
-      const packagesJson = plan
-        ? JSON.stringify(serializePlanPackages(plan))
-        : (existing?.packages_json ?? null);
-
-      const nextStatus: RepoRunStatus =
-        patch.status ?? (existing?.status as RepoRunStatus | undefined) ?? "pending";
-      const isTerminal = isTerminalRepoStatus(nextStatus);
+      const nextStatus: RunStepStatus =
+        input.status ?? (existing?.status as RunStepStatus | undefined) ?? "pending";
       const startedAt =
         existing?.started_at ?? (nextStatus !== "pending" ? ts : null);
-      const finishedAt = isTerminal ? ts : existing?.finished_at ?? null;
+      const finishedAt = isTerminalStepStatus(nextStatus)
+        ? (existing?.finished_at ?? ts)
+        : null;
+      const nextDurationMs =
+        input.durationMs !== undefined
+          ? input.durationMs
+          : existing?.duration_ms ??
+            (finishedAt && startedAt
+              ? Math.max(0, Date.parse(finishedAt) - Date.parse(startedAt))
+              : null);
 
       if (!existing) {
+        const nextSeq =
+          input.seq ??
+          ((
+            this.db
+              .query(
+                "SELECT COALESCE(MAX(seq), -1) + 1 AS next_seq FROM run_steps WHERE run_id = ?",
+              )
+              .get(runId) as { next_seq: number } | null
+          )?.next_seq ?? 0);
+
         this.db
           .query(
-            `INSERT INTO run_repos (
-               run_id, target_repo, branch, remediation_branch, ownership, max_severity,
-               package_count, cve_count, finding_count,
-               consumers_json, root_components_json, packages_json,
-               status, attempt, max_retries,
-               credits_used, credit_budget, cache_hit, dry_run, pr_url, report_path,
-               last_error, started_at, updated_at, finished_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO run_steps (
+               run_id, step_id, seq, name, status, attempt,
+               output_json, error, duration_ms, started_at, finished_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             runId,
-            targetRepo,
-            patch.branch ?? plan?.branch ?? "main",
-            patch.remediationBranch ?? null,
-            patch.ownership ?? plan?.ownership ?? "consumer-repo",
-            patch.maxSeverity ?? plan?.maxSeverity ?? "UNKNOWN",
-            patch.packageCount ?? plan?.packageCount ?? 0,
-            patch.cveCount ?? plan?.cveCount ?? 0,
-            patch.findingCount ?? plan?.findingCount ?? 0,
-            consumersJson,
-            rootComponentsJson,
-            packagesJson,
+            input.stepId,
+            nextSeq,
+            input.name ?? input.stepId,
             nextStatus,
-            patch.attempt ?? 0,
-            patch.maxRetries ?? null,
-            patch.creditsUsed ?? 0,
-            patch.creditBudget ?? null,
-            patch.cacheHit === undefined || patch.cacheHit === null
-              ? null
-              : patch.cacheHit
-                ? 1
-                : 0,
-            patch.dryRun === undefined || patch.dryRun === null
-              ? null
-              : patch.dryRun
-                ? 1
-                : 0,
-            patch.prUrl ?? null,
-            patch.reportPath ?? null,
-            patch.clearError ? null : (patch.lastError ?? null),
+            input.attempt ?? (nextStatus === "running" ? 1 : 0),
+            input.output !== undefined ? JSON.stringify(input.output) : null,
+            input.clearError ? null : (input.error ?? null),
+            nextDurationMs,
             startedAt,
-            ts,
             finishedAt,
+            ts,
           );
       } else {
         this.db
           .query(
-            `UPDATE run_repos SET
-               branch = ?,
-               remediation_branch = ?,
-               ownership = ?,
-               max_severity = ?,
-               package_count = ?,
-               cve_count = ?,
-               finding_count = ?,
-               consumers_json = ?,
-               root_components_json = ?,
-               packages_json = ?,
-               status = ?,
-               attempt = ?,
-               max_retries = ?,
-               credits_used = ?,
-               credit_budget = ?,
-               cache_hit = ?,
-               dry_run = ?,
-               pr_url = ?,
-               report_path = ?,
-               last_error = ?,
-               started_at = ?,
-               updated_at = ?,
-               finished_at = ?
-             WHERE run_id = ? AND target_repo = ?`,
+            `UPDATE run_steps
+             SET seq = ?,
+                 name = ?,
+                 status = ?,
+                 attempt = ?,
+                 output_json = ?,
+                 error = ?,
+                 duration_ms = ?,
+                 started_at = ?,
+                 finished_at = ?,
+                 updated_at = ?
+             WHERE run_id = ? AND step_id = ?`,
           )
           .run(
-            patch.branch ?? plan?.branch ?? existing.branch,
-            patch.remediationBranch !== undefined
-              ? patch.remediationBranch
-              : existing.remediation_branch,
-            patch.ownership ?? plan?.ownership ?? existing.ownership,
-            patch.maxSeverity ?? plan?.maxSeverity ?? existing.max_severity,
-            patch.packageCount ?? plan?.packageCount ?? existing.package_count,
-            patch.cveCount ?? plan?.cveCount ?? existing.cve_count,
-            patch.findingCount ?? plan?.findingCount ?? existing.finding_count,
-            consumersJson,
-            rootComponentsJson,
-            packagesJson,
+            input.seq ?? existing.seq,
+            input.name ?? existing.name,
             nextStatus,
-            patch.attempt !== undefined ? patch.attempt : existing.attempt,
-            patch.maxRetries !== undefined
-              ? patch.maxRetries
-              : existing.max_retries,
-            patch.creditsUsed !== undefined
-              ? patch.creditsUsed
-              : existing.credits_used,
-            patch.creditBudget !== undefined
-              ? patch.creditBudget
-              : existing.credit_budget,
-            patch.cacheHit !== undefined
-              ? patch.cacheHit === null
-                ? null
-                : patch.cacheHit
-                  ? 1
-                  : 0
-              : existing.cache_hit,
-            patch.dryRun !== undefined
-              ? patch.dryRun === null
-                ? null
-                : patch.dryRun
-                  ? 1
-                  : 0
-              : existing.dry_run,
-            patch.prUrl !== undefined ? patch.prUrl : existing.pr_url,
-            patch.reportPath !== undefined
-              ? patch.reportPath
-              : existing.report_path,
-            patch.clearError
+            input.attempt ?? existing.attempt,
+            input.output !== undefined
+              ? JSON.stringify(input.output)
+              : existing.output_json,
+            input.clearError
               ? null
-              : patch.lastError !== undefined
-                ? patch.lastError
-                : existing.last_error,
+              : input.error !== undefined
+                ? input.error
+                : existing.error,
+            nextDurationMs,
             startedAt,
-            ts,
             finishedAt,
+            ts,
             runId,
-            targetRepo,
+            input.stepId,
           );
       }
 
-      if (patch.event) {
-        this.insertEventRow(
-          runId,
-          { targetRepo, ...patch.event },
-          ts,
-        );
-      }
+      this.db
+        .query("UPDATE runs SET current_step = ?, updated_at = ? WHERE run_id = ?")
+        .run(input.stepId, ts, runId);
+    })();
 
-      this.recomputeRunCounts(
+    this.notifyRunChanged(runId);
+  }
+
+  insertEventInTx(
+    runId: string,
+    event: RecordEventInput,
+    ts: string = nowIso(),
+  ): void {
+    this.db
+      .query(
+        `INSERT INTO run_events (run_id, scope, step_id, status, attempt, duration_ms, message, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
         runId,
+        event.scope ?? null,
+        event.stepId,
+        event.status,
+        event.attempt ?? null,
+        event.durationMs ?? null,
+        event.message,
         ts,
-        patch.currentStage ?? null,
-        Boolean(patch.autoFinalize),
       );
-    });
-
-    tx();
-    this.emit(runId);
   }
 
   recordEvent(runId: string, event: RecordEventInput): void {
     const ts = nowIso();
-    this.ensureRun(runId, { currentStage: event.stage });
-    this.insertEventRow(runId, event, ts);
-    this.db
-      .query("UPDATE runs SET updated_at = ? WHERE run_id = ?")
-      .run(ts, runId);
-    this.emit(runId);
-  }
-
-  markRepoFailed(
-    runId: string,
-    targetRepo: string,
-    opts: {
-      reason?: string | null;
-      attempt?: number;
-      creditsUsed?: number;
-      creditBudget?: number | null;
-      autoFinalize?: boolean;
-    } = {},
-  ): void {
-    const reason = opts.reason?.trim() || "Remediation failed";
-    this.updateRepo(runId, targetRepo, {
-      status: "failed",
-      attempt: opts.attempt,
-      creditsUsed: opts.creditsUsed,
-      creditBudget: opts.creditBudget,
-      lastError: reason,
-      currentStage: "finalize",
-      autoFinalize: opts.autoFinalize ?? true,
-      event: {
-        targetRepo,
-        stage: "finalize",
-        status: "failed",
-        attempt: opts.attempt ?? null,
-        message: `${targetRepo} failed: ${reason}`,
-      },
-    });
+    this.db.transaction(() => {
+      this.ensureRunInTx(runId, { currentStep: event.stepId }, ts);
+      this.insertEventInTx(runId, event, ts);
+      this.db
+        .query("UPDATE runs SET updated_at = ? WHERE run_id = ?")
+        .run(ts, runId);
+    })();
+    this.notifyRunChanged(runId);
   }
 
   finalizeRun(
@@ -1064,91 +957,109 @@ export class RunsStore {
       error?: string | null;
       message?: string;
       cancelIncomplete?: boolean;
+      isReap?: boolean;
     } = {},
   ): void {
     const ts = nowIso();
-    const tx = this.db.transaction(() => {
-      this.ensureRun(runId, { currentStage: "finalize" });
+    const cancelIncomplete = Boolean(
+      opts.cancelIncomplete || opts.status === "cancelled",
+    );
+    const trimmedError = opts.error?.trim();
+    const trimmedMessage = opts.message?.trim();
+    const reason =
+      trimmedError ||
+      (opts.status === "cancelled" && trimmedMessage
+        ? trimmedMessage
+        : trimmedMessage
+          ? `Run finalized before step completed (${trimmedMessage})`
+          : "Run stopped before completion");
 
-      if (opts.cancelIncomplete || opts.status === "cancelled") {
-        const trimmedError = opts.error?.trim();
-        const trimmedMessage = opts.message?.trim();
-        const reason =
-          trimmedError ||
-          (opts.status === "cancelled" && trimmedMessage
-            ? trimmedMessage
-            : trimmedMessage
-              ? `Run finalized before repository completed (${trimmedMessage})`
-              : "Run stopped before repository finished");
+    this.db.transaction(() => {
+      this.ensureRunInTx(runId, { currentStep: "finalize" }, ts);
+
+      if (cancelIncomplete) {
         this.db
           .query(
-            `UPDATE run_repos
+            `UPDATE run_steps
              SET status = 'cancelled',
-                 last_error = COALESCE(last_error, ?),
+                 error = COALESCE(error, ?),
                  updated_at = ?,
                  finished_at = COALESCE(finished_at, ?)
              WHERE run_id = ?
-               AND status NOT IN ('completed', 'failed', 'cancelled')`,
+               AND status NOT IN ('completed', 'failed', 'skipped', 'cancelled')`,
           )
           .run(reason, ts, ts, runId);
       }
 
-      const counts = this.getRepoCounts(runId);
+      let inferredStatus: RunStatus | undefined;
+      let mergedSummaryPatch: Record<string, unknown> = {};
+      let hookDefaultMessage: string | undefined;
 
-      let finalStatus: RunStatus;
-      if (opts.status) {
-        finalStatus = opts.status;
-      } else if (counts.total === 0) {
-        finalStatus = opts.error ? "failed" : "completed";
-      } else if (counts.failed === 0 && counts.cancelled === 0) {
-        finalStatus = "completed";
-      } else if (counts.completed > 0) {
-        finalStatus = "partial_failed";
-      } else if (counts.failed > 0) {
-        finalStatus = "failed";
-      } else {
-        finalStatus = "cancelled";
+      for (const hook of this.finalizeHooks) {
+        const res = hook({
+          runId,
+          ts,
+          requestedStatus: opts.status,
+          error: opts.error,
+          message: opts.message,
+          cancelIncomplete,
+          reason,
+          isReap: opts.isReap,
+        });
+        if (!res) continue;
+        if (res.inferredStatus && !inferredStatus) {
+          inferredStatus = res.inferredStatus;
+        }
+        if (res.summaryPatch) {
+          mergedSummaryPatch = { ...mergedSummaryPatch, ...res.summaryPatch };
+        }
+        if (res.defaultMessage && !hookDefaultMessage) {
+          hookDefaultMessage = res.defaultMessage;
+        }
       }
+
+      const finalStatus: RunStatus =
+        opts.status ?? inferredStatus ?? (opts.error ? "failed" : "completed");
+
+      const existing = this.db
+        .query("SELECT summary_json FROM runs WHERE run_id = ?")
+        .get(runId) as { summary_json: string | null } | null;
+      const nextSummary =
+        Object.keys(mergedSummaryPatch).length > 0
+          ? JSON.stringify({
+              ...safeParseJsonObject(existing?.summary_json),
+              ...mergedSummaryPatch,
+            })
+          : existing?.summary_json ?? "{}";
 
       this.db
         .query(
           `UPDATE runs
            SET status = ?,
-               current_stage = 'done',
-               total_repos = ?,
-               completed_repos = ?,
-               failed_repos = ?,
+               current_step = 'done',
+               summary_json = ?,
                error = COALESCE(?, error),
                updated_at = ?,
                finished_at = COALESCE(finished_at, ?)
            WHERE run_id = ?`,
         )
-        .run(
-          finalStatus,
-          counts.total,
-          counts.completed,
-          counts.failed,
-          opts.error ?? null,
-          ts,
-          ts,
-          runId,
-        );
+        .run(finalStatus, nextSummary, opts.error ?? null, ts, ts, runId);
 
-      this.insertEventRow(
+      this.insertEventInTx(
         runId,
         {
-          stage: "finalize",
+          stepId: "finalize",
           status: finalStatus === "completed" ? "succeeded" : "failed",
           message:
             opts.message ??
-            `Run finished with status "${finalStatus}" (${counts.completed}/${counts.total} completed, ${counts.failed} failed${counts.cancelled > 0 ? `, ${counts.cancelled} stopped` : ""})`,
+            hookDefaultMessage ??
+            `Run finished with status "${finalStatus}"`,
         },
         ts,
       );
-    });
+    })();
 
-    tx();
-    this.emit(runId);
+    this.notifyRunChanged(runId);
   }
 
   cancelRun(
@@ -1165,7 +1076,9 @@ export class RunsStore {
       .query("SELECT status FROM runs WHERE run_id = ?")
       .get(runId) as { status: string } | null;
     if (!existing) return abortedCount > 0;
-    if (existing.status !== "running") return abortedCount > 0;
+    if (existing.status !== "running" && existing.status !== "queued") {
+      return abortedCount > 0;
+    }
 
     this.finalizeRun(runId, {
       status: opts.status ?? "cancelled",
@@ -1198,24 +1111,41 @@ export class RunsStore {
       if (activeRunIds?.has(row.run_id) || this.isRunActivelyTracked(row.run_id)) {
         continue;
       }
-      const counts = this.getRepoCounts(row.run_id);
-      const status: RunStatus =
-        counts.completed > 0
-          ? "partial_failed"
-          : counts.failed > 0
-            ? "failed"
-            : "cancelled";
       const reason = `Marked stopped after ${minutes}m of inactivity (orchestrator stopped or disconnected)`;
       this.finalizeRun(row.run_id, {
-        status,
         error: reason,
         message: reason,
         cancelIncomplete: true,
+        isReap: true,
       });
       reaped.push(row.run_id);
     }
 
     return reaped;
+  }
+
+  interruptInFlightRuns(reason = "Interrupted by server restart"): string[] {
+    const rows = this.db
+      .query("SELECT run_id FROM runs WHERE status IN ('running', 'queued')")
+      .all() as Array<{ run_id: string }>;
+    const interrupted: string[] = [];
+    for (const row of rows) {
+      this.finalizeRun(row.run_id, {
+        status: "failed",
+        error: reason,
+        message: reason,
+        cancelIncomplete: true,
+      });
+      interrupted.push(row.run_id);
+    }
+    return interrupted;
+  }
+
+  getRun(runId: string): RunRecord | null {
+    const row = this.db
+      .query("SELECT * FROM runs WHERE run_id = ?")
+      .get(runId) as RawRunRow | null;
+    return row ? mapRunRow(row) : null;
   }
 
   listRuns(limit = 50): RunRecord[] {
@@ -1226,126 +1156,39 @@ export class RunsStore {
     return rows.map(mapRunRow);
   }
 
-  listRunSummaries(limit = 50): RunListItem[] {
-    const runs = this.listRuns(limit);
-    if (runs.length === 0) return [];
-
-    const runIds = runs.map((r) => r.runId);
-    const placeholders = runIds.map(() => "?").join(", ");
-    const repoRows = this.db
+  listQueuedRuns(limit = 50): RunRecord[] {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.db
       .query(
-        `SELECT * FROM run_repos
-         WHERE run_id IN (${placeholders})
-         ORDER BY
-           CASE status
-             WHEN 'patching' THEN 1
-             WHEN 'verifying' THEN 2
-             WHEN 'creating_pr' THEN 3
-             WHEN 'preparing' THEN 4
-             WHEN 'prepared' THEN 5
-             WHEN 'failed' THEN 6
-             WHEN 'pending' THEN 7
-             WHEN 'completed' THEN 8
-             ELSE 9
-           END,
-           target_repo ASC`,
+        "SELECT * FROM runs WHERE status = 'queued' ORDER BY queued_at ASC LIMIT ?",
       )
-      .all(...runIds) as RawRepoRow[];
+      .all(safeLimit) as RawRunRow[];
+    return rows.map(mapRunRow);
+  }
 
-    const reposByRun = new Map<string, RunRepoRecord[]>();
-    for (const row of repoRows) {
-      const mapped = mapRepoRow(row);
-      let list = reposByRun.get(mapped.runId);
-      if (!list) {
-        list = [];
-        reposByRun.set(mapped.runId, list);
-      }
-      list.push(mapped);
-    }
+  listSteps(runId: string): RunStepRecord[] {
+    const rows = this.db
+      .query("SELECT * FROM run_steps WHERE run_id = ? ORDER BY seq ASC")
+      .all(runId) as RawStepRow[];
+    return rows.map(mapStepRow);
+  }
 
-    return runs.map((run) => {
-      const repos = reposByRun.get(run.runId) ?? [];
-      let activeRepos = 0;
-      let pendingRepos = 0;
-      let totalPackages = 0;
-      let totalCves = 0;
-      let totalCreditsUsed = 0;
-      let totalCreditBudgetSum = 0;
-      let hasCreditBudget = false;
-      const severityCounts: Record<string, number> = {};
-      const activeTargets: RunActiveRepoSummary[] = [];
+  listEvents(runId: string, limit = 500): RunEventRecord[] {
+    const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+    const rows = this.db
+      .query("SELECT * FROM run_events WHERE run_id = ? ORDER BY id ASC LIMIT ?")
+      .all(runId, safeLimit) as RawEventRow[];
+    return rows.map(mapEventRow);
+  }
 
-      for (const repo of repos) {
-        const isActive =
-          run.status === "running" && isActiveRepoStatus(repo.status);
-        if (isActive) activeRepos++;
-        if (repo.status === "pending" || repo.status === "prepared") {
-          pendingRepos++;
-        }
-        totalPackages += repo.packageCount;
-        totalCves += repo.cveCount;
-        totalCreditsUsed = Math.round((totalCreditsUsed + (repo.creditsUsed ?? 0)) * 100) / 100;
-        if (repo.creditBudget !== null && repo.creditBudget !== undefined) {
-          totalCreditBudgetSum += repo.creditBudget;
-          hasCreditBudget = true;
-        }
-
-        if (repo.packages.length > 0) {
-          for (const pkg of repo.packages) {
-            if (pkg.cveDetails.length > 0) {
-              for (const cve of pkg.cveDetails) {
-                const sev = cve.severity || "UNKNOWN";
-                severityCounts[sev] = (severityCounts[sev] ?? 0) + 1;
-              }
-            } else {
-              const sev = pkg.severity || "UNKNOWN";
-              severityCounts[sev] = (severityCounts[sev] ?? 0) + 1;
-            }
-          }
-        } else if (repo.maxSeverity && repo.maxSeverity !== "UNKNOWN") {
-          severityCounts[repo.maxSeverity] =
-            (severityCounts[repo.maxSeverity] ?? 0) + Math.max(1, repo.cveCount);
-        }
-
-        if (isActive) {
-          activeTargets.push({
-            targetRepo: repo.targetRepo,
-            status: repo.status,
-            maxSeverity: repo.maxSeverity,
-            packageCount: repo.packageCount,
-            cveCount: repo.cveCount,
-            packagesPreview: repo.packages.slice(0, 3).map((p) => p.component),
-          });
-        }
-      }
-
-      // If no repo is currently active, include up to 2 notable repos (failed or pending) for context
-      if (activeTargets.length === 0 && repos.length > 0) {
-        for (const repo of repos.slice(0, 2)) {
-          activeTargets.push({
-            targetRepo: repo.targetRepo,
-            status: repo.status,
-            maxSeverity: repo.maxSeverity,
-            packageCount: repo.packageCount,
-            cveCount: repo.cveCount,
-            packagesPreview: repo.packages.slice(0, 3).map((p) => p.component),
-          });
-        }
-      }
-
-      return {
-        ...run,
-        activeRepos,
-        pendingRepos,
-        totalPackages,
-        totalCves,
-        totalCreditsUsed,
-        totalCreditBudget: hasCreditBudget ? totalCreditBudgetSum : null,
-        severityCounts,
-        activeTargets,
-        repos,
-      };
-    });
+  getRunSnapshot(runId: string): RunSnapshot | null {
+    const run = this.getRun(runId);
+    if (!run) return null;
+    return {
+      run,
+      steps: this.listSteps(runId),
+      events: this.listEvents(runId),
+    };
   }
 
   getLatestUpdatedAt(): string | null {
@@ -1360,158 +1203,5 @@ export class RunsStore {
       .query("SELECT updated_at FROM runs WHERE run_id = ?")
       .get(runId) as { updated_at: string } | null;
     return row?.updated_at ?? null;
-  }
-
-  getRunSnapshot(runId: string): RunSnapshot | null {
-    const runRow = this.db
-      .query("SELECT * FROM runs WHERE run_id = ?")
-      .get(runId) as RawRunRow | null;
-    if (!runRow) return null;
-
-    const repoRows = this.db
-      .query(
-        `SELECT * FROM run_repos
-         WHERE run_id = ?
-         ORDER BY
-           CASE status
-             WHEN 'patching' THEN 1
-             WHEN 'verifying' THEN 2
-             WHEN 'creating_pr' THEN 3
-             WHEN 'preparing' THEN 4
-             WHEN 'prepared' THEN 5
-             WHEN 'pending' THEN 6
-             WHEN 'failed' THEN 7
-             WHEN 'completed' THEN 8
-             ELSE 9
-           END,
-           target_repo ASC`,
-      )
-      .all(runId) as RawRepoRow[];
-
-    const eventRows = this.db
-      .query("SELECT * FROM run_events WHERE run_id = ? ORDER BY id ASC LIMIT 500")
-      .all(runId) as RawEventRow[];
-
-    return {
-      run: mapRunRow(runRow),
-      repos: repoRows.map(mapRepoRow),
-      events: eventRows.map(mapEventRow),
-    };
-  }
-
-  private getRepoCounts(runId: string): {
-    total: number;
-    completed: number;
-    failed: number;
-    cancelled: number;
-  } {
-    const row = this.db
-      .query(
-        `SELECT
-           COUNT(*) AS total,
-           SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
-           SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
-           SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled
-         FROM run_repos
-         WHERE run_id = ?`,
-      )
-      .get(runId) as {
-      total: number;
-      completed: number | null;
-      failed: number | null;
-      cancelled: number | null;
-    };
-    return {
-      total: row?.total ?? 0,
-      completed: row?.completed ?? 0,
-      failed: row?.failed ?? 0,
-      cancelled: row?.cancelled ?? 0,
-    };
-  }
-
-  private recomputeRunCounts(
-    runId: string,
-    ts: string,
-    currentStage: string | null,
-    autoFinalize: boolean,
-  ): void {
-    const counts = this.getRepoCounts(runId);
-    const allTerminal =
-      counts.total > 0 &&
-      counts.completed + counts.failed + counts.cancelled === counts.total;
-
-    if (autoFinalize && allTerminal) {
-      const finalStatus: RunStatus =
-        counts.failed === 0 && counts.cancelled === 0
-          ? "completed"
-          : counts.completed > 0
-            ? "partial_failed"
-            : counts.failed > 0
-              ? "failed"
-              : "cancelled";
-      this.db
-        .query(
-          `UPDATE runs
-           SET total_repos = ?,
-               completed_repos = ?,
-               failed_repos = ?,
-               status = ?,
-               current_stage = 'done',
-               updated_at = ?,
-               finished_at = COALESCE(finished_at, ?)
-           WHERE run_id = ?`,
-        )
-        .run(
-          counts.total,
-          counts.completed,
-          counts.failed,
-          finalStatus,
-          ts,
-          ts,
-          runId,
-        );
-      return;
-    }
-
-    this.db
-      .query(
-        `UPDATE runs
-         SET total_repos = ?,
-             completed_repos = ?,
-             failed_repos = ?,
-             current_stage = COALESCE(?, current_stage),
-             updated_at = ?
-         WHERE run_id = ?`,
-      )
-      .run(
-        counts.total,
-        counts.completed,
-        counts.failed,
-        currentStage,
-        ts,
-        runId,
-      );
-  }
-
-  private insertEventRow(
-    runId: string,
-    event: RecordEventInput,
-    ts: string = nowIso(),
-  ): void {
-    this.db
-      .query(
-        `INSERT INTO run_events (run_id, target_repo, stage, status, attempt, duration_ms, message, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        runId,
-        event.targetRepo ?? null,
-        event.stage,
-        event.status,
-        event.attempt ?? null,
-        event.durationMs ?? null,
-        event.message,
-        ts,
-      );
   }
 }

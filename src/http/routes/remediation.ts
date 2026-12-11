@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import type { RemediationStore } from "../../db/remediation-store.ts";
 import type { RunsStore, RunStatus } from "../../db/runs-store.ts";
 import { formatPlanTrackingKey } from "../../domain/manifest.ts";
 import {
@@ -77,6 +78,7 @@ export function formatVerifyEventMessage(
 export interface RemediationRouteDeps {
   exec?: CommandRunner;
   runsStore?: RunsStore;
+  remediationStore?: RemediationStore;
 }
 
 async function parseJsonObject(
@@ -118,6 +120,7 @@ export function createRemediationRoute(
   const route = new Hono();
   const exec = deps.exec ?? runCommand;
   const runsStore = deps.runsStore;
+  const remediationStore = deps.remediationStore;
 
   const createAbortScope = (runId: string, requestSignal?: AbortSignal) => {
     const scope = runsStore?.createRunAbortSignal(runId, requestSignal);
@@ -196,15 +199,15 @@ export function createRemediationRoute(
     const startMs = performance.now();
     const releaseActivity = runsStore?.trackRunActivity(runId);
     const abortScope = createAbortScope(runId, c.req.raw.signal);
-    runsStore?.updateRepo(runId, plan.targetRepo, {
+    remediationStore?.updateRepo(runId, plan.targetRepo, {
       plan,
       status: "preparing",
-      currentStage: "prepare",
+      currentStep: "prepare",
       clearError: true,
     });
     runsStore?.recordEvent(runId, {
-      targetRepo: formatPlanTrackingKey(plan),
-      stage: "prepare",
+      scope: formatPlanTrackingKey(plan),
+      stepId: "prepare",
       status: "started",
       message: `Preparing workspace for ${plan.targetRepo}@${input.baseBranch ?? plan.branch ?? "main"}`,
     });
@@ -213,7 +216,7 @@ export function createRemediationRoute(
       abortScope.throwIfCancelled();
       const result = await prepareRemediationWorkspace(input, abortScope.exec);
       abortScope.throwIfCancelled();
-      runsStore?.updateRepo(runId, plan.targetRepo, {
+      remediationStore?.updateRepo(runId, plan.targetRepo, {
         plan,
         status: "prepared",
         remediationBranch: result.remediationBranch,
@@ -221,11 +224,11 @@ export function createRemediationRoute(
         ...(result.rescueCreditsSpent
           ? { creditsUsed: result.rescueCreditsSpent }
           : {}),
-        currentStage: "prepare",
+        currentStep: "prepare",
       });
       runsStore?.recordEvent(runId, {
-        targetRepo: formatPlanTrackingKey(plan),
-        stage: "prepare",
+        scope: formatPlanTrackingKey(plan),
+        stepId: "prepare",
         status: "succeeded",
         durationMs: Math.round(performance.now() - startMs),
         message: result.rescueOutcome
@@ -252,15 +255,15 @@ export function createRemediationRoute(
         );
       }
       const msg = err instanceof Error ? err.message : String(err);
-      runsStore?.updateRepo(runId, plan.targetRepo, {
+      remediationStore?.updateRepo(runId, plan.targetRepo, {
         plan,
         status: "failed",
         lastError: msg,
-        currentStage: "prepare",
+        currentStep: "prepare",
         autoFinalize: true,
         event: {
-          targetRepo: formatPlanTrackingKey(plan),
-          stage: "prepare",
+          scope: formatPlanTrackingKey(plan),
+          stepId: "prepare",
           status: "failed",
           durationMs: Math.round(performance.now() - startMs),
           message: `Workspace preparation failed: ${msg}`,
@@ -354,9 +357,9 @@ export function createRemediationRoute(
       abortScope.throwIfCancelled();
       if (runsStore && plans.length > 0) {
         for (const plan of plans) {
-          runsStore.updateRepo(runId, plan.targetRepo, {
+          remediationStore?.updateRepo(runId, plan.targetRepo, {
             plan,
-            currentStage: "prepare",
+            currentStep: "prepare",
           });
         }
       }
@@ -365,15 +368,15 @@ export function createRemediationRoute(
       const result = await prepareRemediationWorkspacesBatch(input, abortScope.exec, {
         onRepoStart: (plan, index, total) => {
           repoStartTimes.set(plan.targetRepo, performance.now());
-          runsStore?.updateRepo(runId, plan.targetRepo, {
+          remediationStore?.updateRepo(runId, plan.targetRepo, {
             plan,
             status: "preparing",
-            currentStage: "prepare",
+            currentStep: "prepare",
             clearError: true,
           });
           runsStore?.recordEvent(runId, {
-            targetRepo: formatPlanTrackingKey(plan),
-            stage: "prepare",
+            scope: formatPlanTrackingKey(plan),
+            stepId: "prepare",
             status: "started",
             message: `[${index + 1}/${total}] Preparing workspace for ${plan.targetRepo}`,
           });
@@ -381,16 +384,16 @@ export function createRemediationRoute(
         onRepoDone: (prepared, index, total) => {
           const started = repoStartTimes.get(prepared.targetRepo);
           const durationMs = started ? Math.round(performance.now() - started) : null;
-          runsStore?.updateRepo(runId, prepared.targetRepo, {
+          remediationStore?.updateRepo(runId, prepared.targetRepo, {
             plan: prepared.plan,
             status: "prepared",
             remediationBranch: prepared.remediationBranch,
             cacheHit: prepared.cacheHit,
-            currentStage: "prepare",
+            currentStep: "prepare",
           });
           runsStore?.recordEvent(runId, {
-            targetRepo: formatPlanTrackingKey(prepared.plan),
-            stage: "prepare",
+            scope: formatPlanTrackingKey(prepared.plan),
+            stepId: "prepare",
             status: "succeeded",
             durationMs,
             message: `[${index + 1}/${total}] Workspace ready (${prepared.cacheHit ? "cache hit" : "fresh clone"}, branch ${prepared.remediationBranch})`,
@@ -403,15 +406,15 @@ export function createRemediationRoute(
           const started = repoStartTimes.get(plan.targetRepo);
           const durationMs = started ? Math.round(performance.now() - started) : null;
           const msg = err instanceof Error ? err.message : String(err);
-          runsStore?.updateRepo(runId, plan.targetRepo, {
+          remediationStore?.updateRepo(runId, plan.targetRepo, {
             plan,
             status: "failed",
             lastError: msg,
-            currentStage: "prepare",
+            currentStep: "prepare",
           });
           runsStore?.recordEvent(runId, {
-            targetRepo: formatPlanTrackingKey(plan),
-            stage: "prepare",
+            scope: formatPlanTrackingKey(plan),
+            stepId: "prepare",
             status: "failed",
             durationMs,
             message: `[${index + 1}/${total}] Prepare failed: ${msg}`,
@@ -524,19 +527,19 @@ export function createRemediationRoute(
     const startMs = performance.now();
     const releaseActivity = runsStore?.trackRunActivity(runId);
     const abortScope = createAbortScope(runId, c.req.raw.signal);
-    runsStore?.updateRepo(runId, plan.targetRepo, {
+    remediationStore?.updateRepo(runId, plan.targetRepo, {
       plan,
       status: "patching",
       attempt,
       maxRetries: input.maxRetries ?? null,
       creditsUsed: input.creditsUsed ?? 0,
       creditBudget: input.creditBudget ?? null,
-      currentStage: "patch",
+      currentStep: "patch",
       clearError: true,
     });
     runsStore?.recordEvent(runId, {
-      targetRepo: formatPlanTrackingKey(plan),
-      stage: "patch",
+      scope: formatPlanTrackingKey(plan),
+      stepId: "patch",
       status: "started",
       attempt,
       message: `Copilot patch started (attempt ${attempt}${input.maxRetries ? `/${input.maxRetries}` : ""})`,
@@ -550,7 +553,7 @@ export function createRemediationRoute(
       const httpStatus = getCopilotPatchHttpStatus(result);
       const isTerminalFailure = !result.ok && httpStatus >= 400;
 
-      runsStore?.updateRepo(runId, plan.targetRepo, {
+      remediationStore?.updateRepo(runId, plan.targetRepo, {
         plan,
         status: isTerminalFailure ? "failed" : "patching",
         attempt: result.attempt,
@@ -559,11 +562,11 @@ export function createRemediationRoute(
         creditBudget: result.creditBudget,
         lastError: result.ok ? null : (result.error ?? result.code ?? "Copilot patch failed"),
         clearError: result.ok,
-        currentStage: "patch",
+        currentStep: "patch",
         autoFinalize: isTerminalFailure,
         event: {
-          targetRepo: formatPlanTrackingKey(plan),
-          stage: "patch",
+          scope: formatPlanTrackingKey(plan),
+          stepId: "patch",
           status: result.ok ? "succeeded" : "failed",
           attempt: result.attempt,
           durationMs,
@@ -589,15 +592,15 @@ export function createRemediationRoute(
         );
       }
       const msg = err instanceof Error ? err.message : String(err);
-      runsStore?.updateRepo(runId, plan.targetRepo, {
+      remediationStore?.updateRepo(runId, plan.targetRepo, {
         plan,
         status: "failed",
         lastError: msg,
-        currentStage: "patch",
+        currentStep: "patch",
         autoFinalize: true,
         event: {
-          targetRepo: formatPlanTrackingKey(plan),
-          stage: "patch",
+          scope: formatPlanTrackingKey(plan),
+          stepId: "patch",
           status: "failed",
           attempt,
           durationMs: Math.round(performance.now() - startMs),
@@ -666,14 +669,14 @@ export function createRemediationRoute(
     const startMs = performance.now();
     const releaseActivity = runsStore?.trackRunActivity(runId);
     const abortScope = createAbortScope(runId, c.req.raw.signal);
-    runsStore?.updateRepo(runId, plan.targetRepo, {
+    remediationStore?.updateRepo(runId, plan.targetRepo, {
       plan,
       status: "verifying",
-      currentStage: "verify",
+      currentStep: "verify",
     });
     runsStore?.recordEvent(runId, {
-      targetRepo: formatPlanTrackingKey(plan),
-      stage: "verify",
+      scope: formatPlanTrackingKey(plan),
+      stepId: "verify",
       status: "started",
       message: `Verifying lockfile & tests for ${plan.targetRepo}`,
     });
@@ -685,7 +688,7 @@ export function createRemediationRoute(
       const durationMs = Math.round(performance.now() - startMs);
       const isFallback = result.nextAction === "fallback_to_consumers";
 
-      runsStore?.updateRepo(runId, plan.targetRepo, {
+      remediationStore?.updateRepo(runId, plan.targetRepo, {
         plan,
         status: isFallback ? "completed" : "verifying",
         lastError:
@@ -693,12 +696,12 @@ export function createRemediationRoute(
             ? null
             : (result.failureSummary ?? "Verification failed"),
         clearError: result.passed || isFallback,
-        currentStage: "verify",
+        currentStep: "verify",
         autoFinalize: false,
       });
       runsStore?.recordEvent(runId, {
-        targetRepo: formatPlanTrackingKey(plan),
-        stage: "verify",
+        scope: formatPlanTrackingKey(plan),
+        stepId: "verify",
         status: result.passed ? "succeeded" : isFallback ? "info" : "failed",
         durationMs,
         message: formatVerifyEventMessage(result, isFallback),
@@ -724,15 +727,15 @@ export function createRemediationRoute(
         );
       }
       const msg = err instanceof Error ? err.message : String(err);
-      runsStore?.updateRepo(runId, plan.targetRepo, {
+      remediationStore?.updateRepo(runId, plan.targetRepo, {
         plan,
         status: "failed",
         lastError: msg,
-        currentStage: "verify",
+        currentStep: "verify",
         autoFinalize: true,
         event: {
-          targetRepo: formatPlanTrackingKey(plan),
-          stage: "verify",
+          scope: formatPlanTrackingKey(plan),
+          stepId: "verify",
           status: "failed",
           durationMs: Math.round(performance.now() - startMs),
           message: `Verification errored: ${msg}`,
@@ -828,16 +831,16 @@ export function createRemediationRoute(
     const startMs = performance.now();
     const releaseActivity = runsStore?.trackRunActivity(runId);
     const abortScope = createAbortScope(runId, c.req.raw.signal);
-    runsStore?.updateRepo(runId, plan.targetRepo, {
+    remediationStore?.updateRepo(runId, plan.targetRepo, {
       plan,
       status: "creating_pr",
       remediationBranch,
       dryRun,
-      currentStage: "pr",
+      currentStep: "pr",
     });
     runsStore?.recordEvent(runId, {
-      targetRepo: formatPlanTrackingKey(plan),
-      stage: "pr",
+      scope: formatPlanTrackingKey(plan),
+      stepId: "pr",
       status: "started",
       message: dryRun
         ? `Generating dry-run report for ${plan.targetRepo}`
@@ -849,7 +852,7 @@ export function createRemediationRoute(
       const result = await createRemediationDraftPr(input, abortScope.exec);
       abortScope.throwIfCancelled();
       const durationMs = Math.round(performance.now() - startMs);
-      runsStore?.updateRepo(runId, plan.targetRepo, {
+      remediationStore?.updateRepo(runId, plan.targetRepo, {
         plan,
         status: "completed",
         remediationBranch: result.remediationBranch,
@@ -857,11 +860,11 @@ export function createRemediationRoute(
         prUrl: result.prUrl,
         reportPath: result.artifacts?.prReportPath ?? null,
         clearError: true,
-        currentStage: "pr",
+        currentStep: "pr",
         autoFinalize: true,
         event: {
-          targetRepo: formatPlanTrackingKey(plan),
-          stage: "pr",
+          scope: formatPlanTrackingKey(plan),
+          stepId: "pr",
           status: "succeeded",
           durationMs,
           message: result.prUrl
@@ -887,15 +890,15 @@ export function createRemediationRoute(
         );
       }
       const msg = err instanceof Error ? err.message : String(err);
-      runsStore?.updateRepo(runId, plan.targetRepo, {
+      remediationStore?.updateRepo(runId, plan.targetRepo, {
         plan,
         status: "failed",
         lastError: msg,
-        currentStage: "pr",
+        currentStep: "pr",
         autoFinalize: true,
         event: {
-          targetRepo: formatPlanTrackingKey(plan),
-          stage: "pr",
+          scope: formatPlanTrackingKey(plan),
+          stepId: "pr",
           status: "failed",
           durationMs: Math.round(performance.now() - startMs),
           message: `PR creation failed: ${msg}`,
@@ -1053,19 +1056,19 @@ export function createRemediationRoute(
         );
         abortScope.throwIfCancelled();
         const patchStartMs = performance.now();
-        runsStore?.updateRepo(runId, ws.plan.targetRepo, {
+        remediationStore?.updateRepo(runId, ws.plan.targetRepo, {
           plan: ws.plan,
           status: "patching",
           attempt,
           maxRetries,
           creditsUsed,
           creditBudget,
-          currentStage: "patch",
+          currentStep: "patch",
           clearError: true,
         });
         runsStore?.recordEvent(runId, {
-          targetRepo: formatPlanTrackingKey(ws.plan),
-          stage: "patch",
+          scope: formatPlanTrackingKey(ws.plan),
+          stepId: "patch",
           status: "started",
           attempt,
           message: `Copilot patch started (attempt ${attempt}/${maxRetries})`,
@@ -1090,7 +1093,7 @@ export function createRemediationRoute(
         );
         abortScope.throwIfCancelled();
         const patchDurationMs = Math.round(performance.now() - patchStartMs);
-        runsStore?.updateRepo(runId, ws.plan.targetRepo, {
+        remediationStore?.updateRepo(runId, ws.plan.targetRepo, {
           plan: ws.plan,
           status: "patching",
           attempt: patch.attempt,
@@ -1099,10 +1102,10 @@ export function createRemediationRoute(
           creditBudget: patch.creditBudget,
           lastError: patch.ok ? null : (patch.error ?? patch.code ?? "Copilot patch failed"),
           clearError: patch.ok,
-          currentStage: "patch",
+          currentStep: "patch",
           event: {
-            targetRepo: formatPlanTrackingKey(ws.plan),
-            stage: "patch",
+            scope: formatPlanTrackingKey(ws.plan),
+            stepId: "patch",
             status: patch.ok ? "succeeded" : "failed",
             attempt: patch.attempt,
             durationMs: patchDurationMs,
@@ -1114,14 +1117,14 @@ export function createRemediationRoute(
 
         abortScope.throwIfCancelled();
         const verifyStartMs = performance.now();
-        runsStore?.updateRepo(runId, ws.plan.targetRepo, {
+        remediationStore?.updateRepo(runId, ws.plan.targetRepo, {
           plan: ws.plan,
           status: "verifying",
-          currentStage: "verify",
+          currentStep: "verify",
         });
         runsStore?.recordEvent(runId, {
-          targetRepo: formatPlanTrackingKey(ws.plan),
-          stage: "verify",
+          scope: formatPlanTrackingKey(ws.plan),
+          stepId: "verify",
           status: "started",
           message: `Verifying lockfile & tests for ${ws.plan.targetRepo}`,
         });
@@ -1168,8 +1171,8 @@ export function createRemediationRoute(
           abortScope.throwIfCancelled();
           verifyRescueUsed = true;
           runsStore?.recordEvent(runId, {
-            targetRepo: formatPlanTrackingKey(ws.plan),
-            stage: "verify",
+            scope: formatPlanTrackingKey(ws.plan),
+            stepId: "verify",
             status: "info",
             attempt,
             message: `[AI Rescue] Verification command failed; launching bounded verify rescue (limit ${Math.min(rescueCreditBudget, Math.max(0, creditBudget - currentCredits))} cr)`,
@@ -1193,15 +1196,15 @@ export function createRemediationRoute(
           abortScope.throwIfCancelled();
           currentCredits = rescue.creditsUsed;
           creditsUsed = rescue.creditsUsed;
-          runsStore?.updateRepo(runId, ws.plan.targetRepo, {
+          remediationStore?.updateRepo(runId, ws.plan.targetRepo, {
             plan: ws.plan,
             creditsUsed: currentCredits,
             creditBudget,
-            currentStage: "verify",
+            currentStep: "verify",
           });
           runsStore?.recordEvent(runId, {
-            targetRepo: formatPlanTrackingKey(ws.plan),
-            stage: "verify",
+            scope: formatPlanTrackingKey(ws.plan),
+            stepId: "verify",
             status: rescue.outcome === "RECOVERED" ? "succeeded" : "failed",
             attempt,
             durationMs: rescue.durationMs,
@@ -1226,7 +1229,7 @@ export function createRemediationRoute(
           }
         }
 
-        runsStore?.updateRepo(runId, ws.plan.targetRepo, {
+        remediationStore?.updateRepo(runId, ws.plan.targetRepo, {
           plan: ws.plan,
           status: isFallback ? "completed" : "verifying",
           lastError:
@@ -1234,12 +1237,12 @@ export function createRemediationRoute(
               ? null
               : (verify.failureSummary ?? "Verification failed"),
           clearError: verify.passed || isFallback,
-          currentStage: "verify",
+          currentStep: "verify",
           autoFinalize: false,
         });
         runsStore?.recordEvent(runId, {
-          targetRepo: formatPlanTrackingKey(ws.plan),
-          stage: "verify",
+          scope: formatPlanTrackingKey(ws.plan),
+          stepId: "verify",
           status: verify.passed ? "succeeded" : isFallback ? "info" : "failed",
           durationMs: verifyDurationMs,
           message: formatVerifyEventMessage(verify, isFallback),
@@ -1248,31 +1251,131 @@ export function createRemediationRoute(
         if (verify.passed) {
           abortScope.throwIfCancelled();
           const prStartMs = performance.now();
-          runsStore?.updateRepo(runId, ws.plan.targetRepo, {
+          remediationStore?.updateRepo(runId, ws.plan.targetRepo, {
             plan: ws.plan,
             status: "creating_pr",
             remediationBranch: ws.remediationBranch,
             dryRun,
-            currentStage: "pr",
+            currentStep: "pr",
           });
-          const pr = await createRemediationDraftPr(
-            {
-              runId,
-              workspacePath: ws.workspacePath,
+          let pr: Awaited<ReturnType<typeof createRemediationDraftPr>>;
+          try {
+            pr = await createRemediationDraftPr(
+              {
+                runId,
+                workspacePath: ws.workspacePath,
+                plan: ws.plan,
+                remediationBranch: ws.remediationBranch,
+                baseBranch: ws.baseBranch,
+                verification: verify,
+                copilotSummary: patch.copilotOutput,
+                upstreamContext: opts.upstreamContext ?? null,
+                draft: true,
+                dryRun,
+                persist,
+              },
+              abortScope.exec,
+            );
+          } catch (prErr) {
+            if (isRunCancelledError(prErr)) {
+              throw prErr;
+            }
+            const prErrMsg = prErr instanceof Error ? prErr.message : String(prErr);
+            const canRescueCommitHook =
+              enableAiRescue &&
+              !verifyRescueUsed &&
+              prErrMsg.startsWith("git commit failed:") &&
+              currentCredits < creditBudget;
+            if (!canRescueCommitHook) {
+              throw prErr;
+            }
+
+            abortScope.throwIfCancelled();
+            verifyRescueUsed = true;
+            runsStore?.recordEvent(runId, {
+              scope: formatPlanTrackingKey(ws.plan),
+              stepId: "pr",
+              status: "info",
+              attempt,
+              message: `[AI Rescue] git commit hook failed; launching bounded verify rescue (limit ${Math.min(rescueCreditBudget, Math.max(0, creditBudget - currentCredits))} cr)`,
+            });
+            const rescue = await runAiRescueHook(
+              {
+                runId,
+                stage: "verify",
+                workspacePath: ws.workspacePath,
+                plan: ws.plan,
+                errorOutput: prErrMsg,
+                changedFiles: verify.changedFiles,
+                allowUnrelated403Overrides,
+                rescueCreditBudget,
+                totalCreditBudget: creditBudget,
+                creditsUsed: currentCredits,
+                persist,
+              },
+              abortScope.exec,
+            );
+            abortScope.throwIfCancelled();
+            currentCredits = rescue.creditsUsed;
+            creditsUsed = rescue.creditsUsed;
+            remediationStore?.updateRepo(runId, ws.plan.targetRepo, {
               plan: ws.plan,
-              remediationBranch: ws.remediationBranch,
-              baseBranch: ws.baseBranch,
-              verification: verify,
-              copilotSummary: patch.copilotOutput,
-              upstreamContext: opts.upstreamContext ?? null,
-              draft: true,
-              dryRun,
-              persist,
-            },
-            abortScope.exec,
-          );
+              creditsUsed: currentCredits,
+              creditBudget,
+              currentStep: "pr",
+            });
+            runsStore?.recordEvent(runId, {
+              scope: formatPlanTrackingKey(ws.plan),
+              stepId: "pr",
+              status: rescue.outcome === "RECOVERED" ? "succeeded" : "failed",
+              attempt,
+              durationMs: rescue.durationMs,
+              message: `[AI Rescue] Commit hook rescue ${rescue.outcome} (${rescue.creditsSpent} cr, total ${currentCredits}/${creditBudget}): ${rescue.summary}`,
+            });
+
+            if (rescue.outcome !== "RECOVERED") {
+              throw prErr;
+            }
+
+            verify = await verifyRemediationWorkspace(
+              {
+                runId,
+                workspacePath: ws.workspacePath,
+                plan: ws.plan,
+                verifyDownstream: opts.verifyDownstream,
+                copilotOutput: patch.copilotOutput,
+                copilotStructuredOutput: patch.structuredOutput ?? undefined,
+                persist,
+              },
+              abortScope.exec,
+            );
+            abortScope.throwIfCancelled();
+            if (!verify.passed) {
+              throw new Error(
+                verify.failureSummary ||
+                  `Re-verification failed after commit-hook rescue (${prErrMsg})`,
+              );
+            }
+
+            pr = await createRemediationDraftPr(
+              {
+                runId,
+                workspacePath: ws.workspacePath,
+                plan: ws.plan,
+                remediationBranch: ws.remediationBranch,
+                baseBranch: ws.baseBranch,
+                verification: verify,
+                copilotSummary: patch.copilotOutput,
+                upstreamContext: opts.upstreamContext ?? null,
+                draft: true,
+                dryRun,
+                persist,
+              },
+              abortScope.exec,
+            );
+          }
           abortScope.throwIfCancelled();
-          runsStore?.updateRepo(runId, ws.plan.targetRepo, {
+          remediationStore?.updateRepo(runId, ws.plan.targetRepo, {
             plan: ws.plan,
             status: "completed",
             remediationBranch: pr.remediationBranch,
@@ -1280,11 +1383,11 @@ export function createRemediationRoute(
             prUrl: pr.prUrl,
             reportPath: pr.artifacts?.prReportPath ?? null,
             clearError: true,
-            currentStage: "pr",
+            currentStep: "pr",
             autoFinalize: false,
             event: {
-              targetRepo: formatPlanTrackingKey(ws.plan),
-              stage: "pr",
+              scope: formatPlanTrackingKey(ws.plan),
+              stepId: "pr",
               status: "succeeded",
               durationMs: Math.round(performance.now() - prStartMs),
               message: pr.prUrl
@@ -1344,14 +1447,14 @@ export function createRemediationRoute(
               ];
               storedBatchUpdated = true;
 
-              runsStore?.updateRepo(runId, queued.targetRepo, {
+              remediationStore?.updateRepo(runId, queued.targetRepo, {
                 plan: mergedPlan,
                 remediationBranch: mergedBranch,
-                currentStage: "prepare",
+                currentStep: "prepare",
               });
               runsStore?.recordEvent(runId, {
-                targetRepo: formatPlanTrackingKey(mergedPlan),
-                stage: "plan",
+                scope: formatPlanTrackingKey(mergedPlan),
+                stepId: "plan",
                 status: "info",
                 message: `Merged fallback from ${ws.targetRepo} (${fbPlan.packageCount} pkg(s), ${fbPlan.cveCount} CVE(s)) into queued consumer plan — will remediate together in 1 PR (${mergedPlan.packageCount} pkg(s), ${mergedPlan.cveCount} CVE(s))`,
               });
@@ -1438,7 +1541,7 @@ export function createRemediationRoute(
           (isBlocked
             ? `Remediation blocked (${verify.copilotStatus || "stop_blocked"})`
             : "Verification failed; retry or credit limit reached");
-        runsStore?.markRepoFailed(runId, formatPlanTrackingKey(ws.plan), {
+        remediationStore?.markRepoFailed(runId, formatPlanTrackingKey(ws.plan), {
           reason,
           attempt: currentAttempt,
           creditsUsed: currentCredits,
@@ -1504,7 +1607,7 @@ export function createRemediationRoute(
         );
       }
       const message = err instanceof Error ? err.message : String(err);
-      runsStore?.markRepoFailed(runId, formatPlanTrackingKey(activePlan), {
+      remediationStore?.markRepoFailed(runId, formatPlanTrackingKey(activePlan), {
         reason: message,
         autoFinalize: false,
       });
@@ -1581,15 +1684,15 @@ export function createRemediationRoute(
       const result = await runAiRescueHook(input, abortScope.exec);
       abortScope.throwIfCancelled();
       if (runsStore && result.creditsSpent > 0) {
-        runsStore.updateRepo(runId, plan.targetRepo, {
+        remediationStore?.updateRepo(runId, plan.targetRepo, {
           plan,
           creditsUsed: result.creditsUsed,
           creditBudget: result.totalCreditBudget,
-          currentStage: stage,
+          currentStep: stage,
         });
         runsStore.recordEvent(runId, {
-          targetRepo: formatPlanTrackingKey(plan),
-          stage,
+          scope: formatPlanTrackingKey(plan),
+          stepId: stage,
           status: result.outcome === "RECOVERED" ? "succeeded" : "info",
           durationMs: result.durationMs,
           message: `[AI Rescue] ${stage} rescue ${result.outcome} (${result.creditsSpent} cr): ${result.summary}`,
@@ -1644,7 +1747,7 @@ export function createRemediationRoute(
             : typeof body.error === "string" && body.error.trim()
               ? body.error.trim()
               : "Remediation failed";
-      runsStore?.markRepoFailed(runId, targetRepo, {
+      remediationStore?.markRepoFailed(runId, targetRepo, {
         reason,
         attempt: typeof body.attempt === "number" ? body.attempt : undefined,
         creditsUsed:

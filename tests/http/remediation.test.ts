@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { RemediationStore } from "../../src/db/remediation-store.ts";
 import { RunsStore } from "../../src/db/runs-store.ts";
 import {
   mergeRemediationPlans,
@@ -1852,8 +1853,10 @@ describe("http/remediation", () => {
         plan: consumerPlan,
       };
 
+      const remediationStore = new RemediationStore(runsStore);
       const app = createApp({
         runsStore,
+        remediationStore,
         exec: async (cmd) => {
           if (cmd[0] === "copilot") {
             return {
@@ -1913,7 +1916,7 @@ describe("http/remediation", () => {
       });
       expect(finRes.status).toBe(200);
 
-      const snapshot = runsStore.getRunSnapshot("dagu-test-pr-err");
+      const snapshot = remediationStore.getDashboardRunSnapshot("dagu-test-pr-err");
       const repoRow = snapshot?.repos.find(
         (r) => r.targetRepo === "acme-org/consumer-app",
       );
@@ -2201,6 +2204,162 @@ describe("http/remediation", () => {
       runsStore.close();
       await rm(tempDir, { recursive: true, force: true });
       await rm(join(process.cwd(), ".runs", runId), { recursive: true, force: true });
+    }
+  });
+
+  test("POST /api/remediation/run-repo runs all-checks and triggers AI Rescue when git commit pre-commit hook fails", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "task-pilot-commit-rescue-"));
+    try {
+      await Bun.write(
+        join(tempDir, "package.json"),
+        JSON.stringify({
+          name: "@acme-org/ux-utilities",
+          version: "2.1.3",
+          scripts: {
+            "all-checks": "mmscore check",
+            build: "mmscore build --lib",
+            test: "jest",
+          },
+        }),
+      );
+      await Bun.write(
+        join(tempDir, "package-lock.json"),
+        JSON.stringify({
+          name: "@acme-org/ux-utilities",
+          lockfileVersion: 3,
+          packages: {
+            "": { name: "@acme-org/ux-utilities", version: "2.1.3" },
+            "node_modules/ws": { version: "7.5.14" },
+          },
+        }),
+      );
+
+      const consumerPlan: RemediationPlan = {
+        ...samplePlan,
+        dedupKey: "remediate:acme-org/ux-utilities:ws@7.5.11",
+        targetRepo: "acme-org/ux-utilities",
+        ownership: "consumer-repo",
+        consumers: ["acme-org/ux-utilities"],
+        rootComponents: [],
+        packages: [
+          {
+            ...samplePlan.packages[0]!,
+            component: "ws",
+            version: "7.5.11",
+            fixVersion: "7.5.14",
+            consumers: ["acme-org/ux-utilities"],
+            rootComponents: [],
+          },
+        ],
+      };
+
+      const workspace = {
+        runId: "test-commit-rescue",
+        targetRepo: consumerPlan.targetRepo,
+        baseBranch: "main",
+        remediationBranch: "fix/vuln-ws-7-5-14-5156d92a",
+        workspacePath: tempDir,
+        cacheHit: true,
+        depsInstalled: true,
+        installDurationMs: 0,
+        packageName: "@acme-org/ux-utilities",
+        detectedScripts: ["all-checks", "build", "test"],
+        recommendedVerifyCommands: ["npm run all-checks", "npm run build", "npm test"],
+        plan: consumerPlan,
+      };
+
+      let copilotCalls = 0;
+      let commitCalls = 0;
+      let allChecksCalls = 0;
+      let rescuePromptSeen = "";
+
+      const app = createApp({
+        exec: async (cmd) => {
+          if (cmd[0] === "copilot") {
+            copilotCalls += 1;
+            const promptArg = cmd[cmd.indexOf("-p") + 1] ?? "";
+            if (copilotCalls === 1) {
+              return {
+                exitCode: 0,
+                stdout:
+                  'Updated ws.\n```json\n{"status":"LOCKFILE_REFRESHED","impactScope":"CONSUMER_ONLY","repository":"acme-org/ux-utilities","vulnerablePackage":"ws","advisories":["CVE-2026-140009"],"changedFiles":["package-lock.json"],"prReady":true}\n```\n',
+                stderr: "",
+                timedOut: false,
+              };
+            }
+            rescuePromptSeen = promptArg;
+            return {
+              exitCode: 0,
+              stdout:
+                'Removed unused @ts-expect-error.\n```json\n{"outcome":"RECOVERED","summary":"Removed unused @ts-expect-error in test file so husky pre-commit passes."}\n```\nAI Credits 1.5 (8s)\n',
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "git" && cmd[1] === "status") {
+            return {
+              exitCode: 0,
+              stdout: " M package-lock.json\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd.join(" ").includes("npm run all-checks")) {
+            allChecksCalls += 1;
+            return { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "git" && cmd.includes("commit")) {
+            commitCalls += 1;
+            if (commitCalls === 1) {
+              return {
+                exitCode: 1,
+                stdout: "",
+                stderr:
+                  "src/helpers/tests/initialize-module.test.ts(9,1): error TS2578: Unused '@ts-expect-error' directive.\nhusky - pre-commit script failed (code 1)",
+                timedOut: false,
+              };
+            }
+            return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
+            return { exitCode: 0, stdout: "[]", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "create") {
+            return {
+              exitCode: 0,
+              stdout: "https://github.com/acme-org/ux-utilities/pull/77\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+        },
+        enableLogging: false,
+      });
+
+      const res = await app.request("/api/remediation/run-repo", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId: "test-commit-rescue",
+          workspace,
+          enableAiRescue: true,
+          rescueCreditBudget: 10,
+          dryRun: false,
+          persist: false,
+        }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { ok: boolean; status: string };
+      expect(body.ok).toBe(true);
+      expect(body.status).toBe("completed");
+      expect(allChecksCalls).toBe(2);
+      expect(commitCalls).toBe(2);
+      expect(copilotCalls).toBe(2);
+      expect(rescuePromptSeen).toContain("TS2578");
+      expect(rescuePromptSeen).toContain("husky - pre-commit script failed");
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
     }
   });
 });

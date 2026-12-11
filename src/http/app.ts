@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { RemediationStore } from "../db/remediation-store.ts";
 import { RunsStore } from "../db/runs-store.ts";
 import {
   GitHubClientError,
@@ -20,6 +21,7 @@ export interface AppConfig {
   createGitHubClient?: () => GitHubRepoClient;
   exec?: CommandRunner;
   runsStore?: RunsStore;
+  remediationStore?: RemediationStore;
   runsDbPath?: string;
   uploadsDir?: string;
   /** Enables request/response logging to stderr (defaults to true outside tests). */
@@ -85,6 +87,8 @@ export function createApp(config: AppConfig = {}): Hono {
       config.runsDbPath ??
         (process.env.NODE_ENV === "test" ? ":memory:" : undefined),
     );
+  const remediationStore =
+    config.remediationStore ?? new RemediationStore(runsStore);
 
   const envStaleMs = Number(process.env.TASKPILOT_STALE_RUN_TIMEOUT_MS);
   const staleRunTimeoutMs =
@@ -175,7 +179,7 @@ export function createApp(config: AppConfig = {}): Hono {
   });
 
   // Unauthenticated Run Status Dashboard (/runs, /runs/:runId, /runs/:runId/stream)
-  app.route("/runs", createDashboardRoute({ runsStore }));
+  app.route("/runs", createDashboardRoute({ runsStore, remediationStore }));
 
   // Unauthenticated File Uploads UI & API (/uploads, /uploads/files)
   app.route("/uploads", createUploadsRoute({ uploadsDir: config.uploadsDir }));
@@ -197,13 +201,14 @@ export function createApp(config: AppConfig = {}): Hono {
   app.route("/api/preflight", createPreflightRoute({ exec: config.exec }));
   app.route(
     "/api/remediation",
-    createRemediationRoute({ exec: config.exec, runsStore }),
+    createRemediationRoute({ exec: config.exec, runsStore, remediationStore }),
   );
   app.route(
     "/api/vulnerabilities",
     createVulnerabilitiesRoute({
       createGitHubClient: config.createGitHubClient,
       runsStore,
+      remediationStore,
       uploadsDir: config.uploadsDir,
     }),
   );

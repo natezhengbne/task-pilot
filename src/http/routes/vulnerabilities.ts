@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import type { RemediationStore } from "../../db/remediation-store.ts";
 import type { RunsStore } from "../../db/runs-store.ts";
 import { planRemediations } from "../../domain/remediation-plan.ts";
 import {
@@ -80,6 +81,7 @@ function normalizeStringList(value: string[] | string | undefined): string[] | u
 export interface VulnerabilitiesRouteDeps {
   createGitHubClient?: () => GitHubRepoClient;
   runsStore?: RunsStore;
+  remediationStore?: RemediationStore;
   uploadsDir?: string;
 }
 
@@ -90,6 +92,7 @@ export function createVulnerabilitiesRoute(
   const createGitHubClient =
     deps.createGitHubClient ?? (() => new GhCliRepoClient());
   const runsStore = deps.runsStore;
+  const remediationStore = deps.remediationStore;
   const uploadsDir = deps.uploadsDir ?? DEFAULT_UPLOADS_DIR;
 
   route.get("/sources", (c) => {
@@ -193,7 +196,7 @@ export function createVulnerabilitiesRoute(
     const result = ingestVulnerabilities(adapter, payload, policy);
     const durationMs = Math.round(performance.now() - startMs);
 
-    runsStore?.recordIngest(runId, {
+    remediationStore?.recordIngest(runId, {
       source: adapter.name,
       totalFindings: result.findings.length,
       phase: typeof body.phase === "string" ? body.phase : null,
@@ -312,7 +315,7 @@ export function createVulnerabilitiesRoute(
 
     const startMs = performance.now();
     const releaseActivity = runsStore?.trackRunActivity(runId);
-    runsStore?.ensureRun(runId, { currentStage: "plan" });
+    runsStore?.ensureRun(runId, { currentStep: "plan" });
     try {
       const result = await planRemediations(findings, {
         ownershipRules,
@@ -320,7 +323,7 @@ export function createVulnerabilitiesRoute(
         strictGitHub,
       });
       const durationMs = Math.round(performance.now() - startMs);
-      runsStore?.recordPlans(runId, result.plans, { durationMs });
+      remediationStore?.recordPlans(runId, result.plans, { durationMs });
 
       let artifacts: { plansOutputPath: string } | undefined;
       if (persist) {

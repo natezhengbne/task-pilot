@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { RemediationStore } from "../../src/db/remediation-store.ts";
 import { RunsStore } from "../../src/db/runs-store.ts";
 import type { RemediationPlan } from "../../src/domain/remediation-plan.ts";
 import { createApp } from "../../src/http/app.ts";
@@ -52,13 +53,14 @@ describe("generic cancellation (POST /api/cancel/:runId + AbortSignal)", () => {
       JSON.stringify({ name: "@acme-org/shared-core", scripts: { build: "echo ok" } }),
     );
     const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
     const plan = makePlan();
-    runsStore.recordIngest("dagu-99", {
+    remediationStore.recordIngest("dagu-99", {
       source: "wiz-graphql",
       totalFindings: 1,
       phase: "Phase 3 - Full Remediation + Draft PR",
     });
-    runsStore.recordPlans("dagu-99", [plan]);
+    remediationStore.recordPlans("dagu-99", [plan]);
 
     let copilotStarted!: () => void;
     const copilotStartedPromise = new Promise<void>((resolve) => {
@@ -94,6 +96,7 @@ describe("generic cancellation (POST /api/cancel/:runId + AbortSignal)", () => {
     try {
       const app = createApp({
         runsStore,
+        remediationStore,
         exec: mockExec,
         enableLogging: false,
         staleRunTimeoutMs: 0,
@@ -156,7 +159,7 @@ describe("generic cancellation (POST /api/cancel/:runId + AbortSignal)", () => {
       expect(invokedCommands.length).toBe(1);
       expect(invokedCommands[0]).toContain("copilot");
 
-      const snap = runsStore.getRunSnapshot("dagu-99");
+      const snap = remediationStore.getDashboardRunSnapshot("dagu-99");
       expect(snap?.run.status).toBe("cancelled");
       expect(snap?.repos[0]?.status).toBe("cancelled");
       expect(snap?.repos[0]?.prUrl).toBeNull();
@@ -185,7 +188,8 @@ describe("generic cancellation (POST /api/cancel/:runId + AbortSignal)", () => {
       });
       expect(notFound.status).toBe(404);
 
-      runsStore.recordIngest("dagu-100", { source: "wiz-graphql", totalFindings: 0 });
+      const remediationStore = new RemediationStore(runsStore);
+      remediationStore.recordIngest("dagu-100", { source: "wiz-graphql", totalFindings: 0 });
       const okRes = await app.request("/api/cancel/dagu-100", {
         method: "POST",
         headers: { Authorization: "Bearer secret-token" },
@@ -204,9 +208,10 @@ describe("generic cancellation (POST /api/cancel/:runId + AbortSignal)", () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "task-pilot-client-abort-"));
     writeFileSync(join(tmpDir, "package.json"), JSON.stringify({ name: "pkg" }));
     const runsStore = new RunsStore(":memory:");
+    const remediationStore = new RemediationStore(runsStore);
     const plan = makePlan();
-    runsStore.recordIngest("dagu-101", { source: "wiz-graphql", totalFindings: 1 });
-    runsStore.recordPlans("dagu-101", [plan]);
+    remediationStore.recordIngest("dagu-101", { source: "wiz-graphql", totalFindings: 1 });
+    remediationStore.recordPlans("dagu-101", [plan]);
 
     let copilotStarted!: () => void;
     const copilotStartedPromise = new Promise<void>((resolve) => {
@@ -234,6 +239,7 @@ describe("generic cancellation (POST /api/cancel/:runId + AbortSignal)", () => {
     try {
       const app = createApp({
         runsStore,
+        remediationStore,
         exec: mockExec,
         enableLogging: false,
         staleRunTimeoutMs: 0,
@@ -271,7 +277,7 @@ describe("generic cancellation (POST /api/cancel/:runId + AbortSignal)", () => {
       const res = await resPromise;
       expect(res.status).toBe(409);
 
-      const snap = runsStore.getRunSnapshot("dagu-101");
+      const snap = remediationStore.getDashboardRunSnapshot("dagu-101");
       expect(snap?.run.status).toBe("cancelled");
       expect(snap?.repos[0]?.status).toBe("cancelled");
     } finally {

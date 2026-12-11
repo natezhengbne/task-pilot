@@ -103,7 +103,14 @@ export interface WorkspaceGitChanges {
   diffStat: string;
 }
 
-const VERIFY_SCRIPT_PRIORITY = ["typecheck", "build", "test", "lint"] as const;
+const VERIFY_SCRIPT_PRIORITY = [
+  "typecheck",
+  "all-checks",
+  "check",
+  "build",
+  "test",
+  "lint",
+] as const;
 
 function sanitizeRepoDirName(repo: string): string {
   return repo

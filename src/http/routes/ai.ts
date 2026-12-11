@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import type { RunsStore, RunStage } from "../../db/runs-store.ts";
+import type { RunsStore } from "../../db/runs-store.ts";
 import {
   runGenericAiRescue,
   type RunGenericAiRescueInput,
@@ -12,16 +12,6 @@ export interface AiRouteDeps {
   exec?: CommandRunner;
   runsStore?: RunsStore;
 }
-
-const VALID_RUN_STAGES = new Set<RunStage>([
-  "ingest",
-  "plan",
-  "prepare",
-  "patch",
-  "verify",
-  "pr",
-  "finalize",
-]);
 
 async function parseJsonObject(
   rawBody: string,
@@ -149,12 +139,9 @@ export function createAiRoute(deps: AiRouteDeps = {}): Hono {
           ? body.targetRepo.trim()
           : null;
       if (runsStore && targetRepo && result.creditsSpent > 0) {
-        const mappedStage: RunStage = VALID_RUN_STAGES.has(stage as RunStage)
-          ? (stage as RunStage)
-          : "patch";
         runsStore.recordEvent(runId, {
-          targetRepo,
-          stage: mappedStage,
+          scope: targetRepo,
+          stepId: stage,
           status: result.outcome === "RECOVERED" ? "succeeded" : "info",
           durationMs: result.durationMs,
           message: `[AI Rescue:${domain}/${stage}] ${result.outcome} (${result.creditsSpent} cr): ${result.summary}`,
