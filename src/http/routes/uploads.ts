@@ -37,6 +37,7 @@ function renderUploadsPage(files: UploadedFileInfo[]): string {
         <td class="mono muted">${escapeHtml(f.uploadedAt.replace("T", " ").slice(0, 19))}</td>
         <td class="col-right">
           <div class="row-actions">
+            <a class="btn-secondary" href="/workflows?workflow=wiz-remediation&amp;report_path=${encodeURIComponent(f.name)}" style="display:inline-flex;align-items:center;text-decoration:none;padding:5px 10px;border-radius:6px;font-size:12px">Run ↗</a>
             <button type="button" class="btn-secondary" data-copy="${escapeHtml(f.name)}">Copy Name</button>
             <button type="button" class="btn-danger" data-delete="${escapeHtml(f.name)}">Delete</button>
           </div>
@@ -256,6 +257,7 @@ function renderUploadsPage(files: UploadedFileInfo[]): string {
       <div class="brand">
         <span class="brand-dot"></span>
         <h1>TaskPilot Uploads</h1>
+        <a class="nav-tab" href="/workflows" style="border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text);margin-left:8px">Workflows ↗</a>
       </div>
       <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
         <span id="files-count" class="muted">${files.length} file(s)</span>

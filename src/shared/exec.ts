@@ -56,6 +56,21 @@ export function bindExecSignal(
   };
 }
 
+/**
+ * Wraps a CommandRunner so every spawned command receives the given extra
+ * environment variables (call-site `options.env` still takes precedence).
+ */
+export function bindExecEnv(
+  exec: (cmd: string[], options?: ExecOptions) => Promise<ExecResult>,
+  extraEnv: Record<string, string | undefined>,
+): (cmd: string[], options?: ExecOptions) => Promise<ExecResult> {
+  return (cmd: string[], options: ExecOptions = {}) =>
+    exec(cmd, {
+      ...options,
+      env: { ...extraEnv, ...options.env },
+    });
+}
+
 async function readStream(
   stream: ReadableStream<Uint8Array> | number | null | undefined,
   onChunk?: (chunk: string) => void,

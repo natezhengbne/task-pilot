@@ -1,7 +1,10 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Hono } from "hono";
 import type { RemediationStore } from "../../db/remediation-store.ts";
 import type { RunsStore, RunStatus } from "../../db/runs-store.ts";
-import { formatPlanTrackingKey } from "../../domain/manifest.ts";
+import { formatPlanArtifactSlug, formatPlanTrackingKey, resolvePlanManifest } from "../../domain/manifest.ts";
 import {
   mergeRemediationPlans,
   type RemediationPlan,
@@ -12,6 +15,10 @@ import {
   type StructuredRemediationOutput,
   type UpstreamTriageContext,
 } from "../../domain/remediation.ts";
+import {
+  checkPrCiActions,
+  type CheckPrCiResult,
+} from "../../services/remediation/ci.ts";
 import {
   getCopilotPatchHttpStatus,
   runCopilotRemediationPatch,
@@ -40,6 +47,7 @@ import {
   type PrepareWorkspacesBatchInput,
 } from "../../services/remediation/workspace.ts";
 import {
+  bindExecEnv,
   bindExecSignal,
   isRunCancelledError,
   RunCancelledError,
@@ -145,6 +153,309 @@ export function createRemediationRoute(
       markCancelledIfClientAborted,
       cleanup: () => scope?.cleanup(),
     };
+  };
+
+  interface RunPrCiCheckAndRepairInput {
+    runId: string;
+    plan: RemediationPlan;
+    targetRepo: string;
+    workspacePath: string;
+    remediationBranch: string;
+    baseBranch: string;
+    prUrl: string;
+    commitSha: string | null;
+    reportPath: string | null;
+    maxCiRepairAttempts: number;
+    creditBudget: number;
+    creditsUsed: number;
+    rescueCreditBudget: number;
+    enableAiRescue: boolean;
+    allowUnrelated403Overrides?: boolean;
+    ensureDepsInstalled: boolean;
+    verifyDownstream: boolean;
+    persist: boolean;
+    ciTimeoutMs?: number;
+    ciPollIntervalMs?: number;
+    ciNoChecksGraceMs?: number;
+    copilotSummary?: string | null;
+    upstreamContext?: UpstreamTriageContext | null;
+    changedFiles?: string[];
+    patchAttempt?: number;
+    repoExec: CommandRunner;
+    abortScope: ReturnType<typeof createAbortScope>;
+  }
+
+  interface RunPrCiCheckAndRepairResult {
+    ok: boolean;
+    prUrl: string;
+    prUpdated: boolean;
+    commitSha: string | null;
+    reportPath: string | null;
+    ciChecks: CheckPrCiResult;
+    ciRepairAttempts: number;
+    creditsUsed: number;
+    reason?: string;
+  }
+
+  const runPrCiCheckAndRepair = async (
+    params: RunPrCiCheckAndRepairInput,
+  ): Promise<RunPrCiCheckAndRepairResult> => {
+    const {
+      runId,
+      plan,
+      targetRepo,
+      workspacePath,
+      remediationBranch,
+      baseBranch,
+      maxCiRepairAttempts,
+      creditBudget,
+      rescueCreditBudget,
+      enableAiRescue,
+      allowUnrelated403Overrides,
+      ensureDepsInstalled,
+      verifyDownstream,
+      persist,
+      ciTimeoutMs,
+      ciPollIntervalMs,
+      ciNoChecksGraceMs,
+      copilotSummary,
+      upstreamContext,
+      patchAttempt = 1,
+      repoExec,
+      abortScope,
+    } = params;
+
+    let activePrUrl = params.prUrl;
+    let activeCommitSha = params.commitSha;
+    let activeReportPath = params.reportPath;
+    let prUpdated = false;
+    let currentCredits = params.creditsUsed;
+    let changedFiles = params.changedFiles ?? [];
+    let ciRepairAttempt = 0;
+
+    while (true) {
+      abortScope.throwIfCancelled();
+      remediationStore?.updateRepo(runId, plan.targetRepo, {
+        plan,
+        status: "verifying",
+        remediationBranch,
+        prUrl: activePrUrl,
+        reportPath: activeReportPath,
+        currentStep: "ci",
+      });
+      runsStore?.recordEvent(runId, {
+        scope: formatPlanTrackingKey(plan),
+        stepId: "ci",
+        status: "started",
+        attempt: ciRepairAttempt + 1,
+        message: `Checking GitHub Actions for PR ${activePrUrl}`,
+      });
+
+      const ciChecks = await checkPrCiActions(
+        {
+          targetRepo,
+          prUrl: activePrUrl,
+          commitSha: activeCommitSha,
+          workspacePath,
+          timeoutMs: ciTimeoutMs,
+          pollIntervalMs: ciPollIntervalMs,
+          noChecksGraceMs: ciNoChecksGraceMs,
+          signal: abortScope.signal,
+        },
+        repoExec,
+      );
+      abortScope.throwIfCancelled();
+
+      if (ciChecks.status === "passed" || ciChecks.status === "no_checks") {
+        runsStore?.recordEvent(runId, {
+          scope: formatPlanTrackingKey(plan),
+          stepId: "ci",
+          status: ciChecks.status === "passed" ? "succeeded" : "info",
+          attempt: ciRepairAttempt + 1,
+          durationMs: ciChecks.durationMs,
+          message:
+            ciChecks.status === "passed"
+              ? `PR CI checks passed (${ciChecks.checks.length} check(s))`
+              : `No GitHub Actions / PR checks triggered for ${activePrUrl}`,
+        });
+        return {
+          ok: true,
+          prUrl: activePrUrl,
+          prUpdated,
+          commitSha: activeCommitSha,
+          reportPath: activeReportPath,
+          ciChecks,
+          ciRepairAttempts: ciRepairAttempt,
+          creditsUsed: currentCredits,
+        };
+      }
+
+      runsStore?.recordEvent(runId, {
+        scope: formatPlanTrackingKey(plan),
+        stepId: "ci",
+        status: "failed",
+        attempt: ciRepairAttempt + 1,
+        durationMs: ciChecks.durationMs,
+        message:
+          ciChecks.failureSummary ??
+          `PR CI checks ended with status '${ciChecks.status}'`,
+      });
+
+      const canRepairCi =
+        enableAiRescue &&
+        ciChecks.status === "failed" &&
+        ciRepairAttempt < maxCiRepairAttempts &&
+        currentCredits < creditBudget;
+
+      if (!canRepairCi) {
+        const reason =
+          ciChecks.failureSummary ||
+          `PR CI checks ${ciChecks.status} for ${activePrUrl}`;
+        remediationStore?.markRepoFailed(runId, formatPlanTrackingKey(plan), {
+          reason,
+          attempt: patchAttempt,
+          creditsUsed: currentCredits,
+          creditBudget,
+          autoFinalize: false,
+        });
+        return {
+          ok: false,
+          prUrl: activePrUrl,
+          prUpdated,
+          commitSha: activeCommitSha,
+          reportPath: activeReportPath,
+          ciChecks,
+          ciRepairAttempts: ciRepairAttempt,
+          creditsUsed: currentCredits,
+          reason,
+        };
+      }
+
+      ciRepairAttempt += 1;
+      runsStore?.recordEvent(runId, {
+        scope: formatPlanTrackingKey(plan),
+        stepId: "ci",
+        status: "info",
+        attempt: ciRepairAttempt,
+        message: `[AI Rescue] PR CI failed; launching Copilot CI repair (${ciRepairAttempt}/${maxCiRepairAttempts}, limit ${Math.min(rescueCreditBudget, Math.max(0, creditBudget - currentCredits))} cr)`,
+      });
+
+      const ciRescue = await runAiRescueHook(
+        {
+          runId,
+          stage: "ci",
+          workspacePath,
+          plan,
+          errorOutput:
+            ciChecks.failureSummary ?? "GitHub Actions CI check failed.",
+          changedFiles,
+          allowUnrelated403Overrides,
+          rescueCreditBudget,
+          totalCreditBudget: creditBudget,
+          creditsUsed: currentCredits,
+          persist,
+        },
+        repoExec,
+      );
+      abortScope.throwIfCancelled();
+      currentCredits = ciRescue.creditsUsed;
+      remediationStore?.updateRepo(runId, plan.targetRepo, {
+        plan,
+        creditsUsed: currentCredits,
+        creditBudget,
+        currentStep: "ci",
+      });
+      runsStore?.recordEvent(runId, {
+        scope: formatPlanTrackingKey(plan),
+        stepId: "ci",
+        status: ciRescue.outcome === "RECOVERED" ? "succeeded" : "failed",
+        attempt: ciRepairAttempt,
+        durationMs: ciRescue.durationMs,
+        message: `[AI Rescue] CI repair ${ciRescue.outcome} (${ciRescue.creditsSpent} cr, total ${currentCredits}/${creditBudget}): ${ciRescue.summary}`,
+      });
+
+      if (ciRescue.outcome !== "RECOVERED") {
+        const reason = `PR CI failed and Copilot repair returned ${ciRescue.outcome}: ${ciRescue.summary}`;
+        remediationStore?.markRepoFailed(runId, formatPlanTrackingKey(plan), {
+          reason,
+          attempt: patchAttempt,
+          creditsUsed: currentCredits,
+          creditBudget,
+          autoFinalize: false,
+        });
+        return {
+          ok: false,
+          prUrl: activePrUrl,
+          prUpdated,
+          commitSha: activeCommitSha,
+          reportPath: activeReportPath,
+          ciChecks,
+          ciRepairAttempts: ciRepairAttempt,
+          creditsUsed: currentCredits,
+          reason,
+        };
+      }
+
+      const reverify = await verifyRemediationWorkspace(
+        {
+          runId,
+          workspacePath,
+          plan,
+          requireChanges: false,
+          ensureDepsInstalled,
+          verifyDownstream,
+          persist,
+        },
+        repoExec,
+      );
+      abortScope.throwIfCancelled();
+      changedFiles = reverify.changedFiles;
+      if (!reverify.passed) {
+        const reason =
+          reverify.failureSummary ||
+          `Local re-verification failed after Copilot CI repair (attempt ${ciRepairAttempt}).`;
+        remediationStore?.markRepoFailed(runId, formatPlanTrackingKey(plan), {
+          reason,
+          attempt: patchAttempt,
+          creditsUsed: currentCredits,
+          creditBudget,
+          autoFinalize: false,
+        });
+        return {
+          ok: false,
+          prUrl: activePrUrl,
+          prUpdated,
+          commitSha: activeCommitSha,
+          reportPath: activeReportPath,
+          ciChecks,
+          ciRepairAttempts: ciRepairAttempt,
+          creditsUsed: currentCredits,
+          reason,
+        };
+      }
+
+      const updatedPr = await createRemediationDraftPr(
+        {
+          runId,
+          workspacePath,
+          plan,
+          remediationBranch,
+          baseBranch,
+          verification: reverify,
+          copilotSummary: copilotSummary ?? null,
+          upstreamContext: upstreamContext ?? null,
+          draft: true,
+          dryRun: false,
+          persist,
+        },
+        repoExec,
+      );
+      abortScope.throwIfCancelled();
+      activePrUrl = updatedPr.prUrl ?? activePrUrl;
+      activeCommitSha = updatedPr.commitSha;
+      activeReportPath = updatedPr.artifacts?.prReportPath ?? activeReportPath;
+      prUpdated = Boolean(updatedPr.prUpdated) || prUpdated;
+    }
   };
 
   /**
@@ -1008,6 +1319,30 @@ export function createRemediationRoute(
         ? Math.floor(body.rescueCreditBudget)
         : DEFAULT_RESCUE_CREDIT_BUDGET;
     const verifyDownstream = Boolean(body.verifyDownstream);
+    const checkPrCi =
+      typeof body.checkPrCi === "boolean"
+        ? body.checkPrCi
+        : process.env.NODE_ENV !== "test";
+    const maxCiRepairAttempts =
+      typeof body.maxCiRepairAttempts === "number" && body.maxCiRepairAttempts >= 0
+        ? Math.min(Math.floor(body.maxCiRepairAttempts), 5)
+        : 2;
+    const ciTimeoutMs =
+      typeof body.ciTimeoutMs === "number" && body.ciTimeoutMs > 0
+        ? Math.floor(body.ciTimeoutMs)
+        : undefined;
+    const ciPollIntervalMs =
+      typeof body.ciPollIntervalMs === "number" && body.ciPollIntervalMs > 0
+        ? Math.floor(body.ciPollIntervalMs)
+        : undefined;
+    const ciNoChecksGraceMs =
+      typeof body.ciNoChecksGraceMs === "number" && body.ciNoChecksGraceMs >= 0
+        ? Math.floor(body.ciNoChecksGraceMs)
+        : undefined;
+    const ensureDepsInstalled =
+      typeof body.ensureDepsInstalled === "boolean"
+        ? body.ensureDepsInstalled
+        : process.env.NODE_ENV !== "test";
     const persist = typeof body.persist === "boolean" ? body.persist : true;
     const workspacesRoot =
       typeof body.workspacesRoot === "string" ? body.workspacesRoot : undefined;
@@ -1027,6 +1362,19 @@ export function createRemediationRoute(
       },
     ): Promise<Record<string, unknown>[]> => {
       activePlan = ws.plan;
+      const manifest = resolvePlanManifest(ws.plan);
+      let npmCacheDir: string | null = null;
+      if (manifest.ecosystem === "npm") {
+        npmCacheDir = await mkdtemp(join(tmpdir(), "taskpilot-npm-cache-"));
+      }
+      const repoExec = npmCacheDir
+        ? bindExecEnv(abortScope.exec, {
+            npm_config_cache: npmCacheDir,
+            NPM_CONFIG_CACHE: npmCacheDir,
+          })
+        : abortScope.exec;
+
+      try {
       let attempt = 1;
       let creditsUsed = ws.rescueCreditsSpent ?? 0;
       let previousError: string | null = null;
@@ -1052,7 +1400,7 @@ export function createRemediationRoute(
           ws.workspacePath,
           ws.remediationBranch,
           ws.baseBranch,
-          abortScope.exec,
+          repoExec,
         );
         abortScope.throwIfCancelled();
         const patchStartMs = performance.now();
@@ -1089,7 +1437,7 @@ export function createRemediationRoute(
             extraInstructions: mergedExtraInstructions || undefined,
             persist,
           },
-          abortScope.exec,
+          repoExec,
         );
         abortScope.throwIfCancelled();
         const patchDurationMs = Math.round(performance.now() - patchStartMs);
@@ -1134,12 +1482,13 @@ export function createRemediationRoute(
             runId,
             workspacePath: ws.workspacePath,
             plan: ws.plan,
+            ensureDepsInstalled,
             verifyDownstream: opts.verifyDownstream,
             copilotOutput: patch.copilotOutput,
             copilotStructuredOutput: patch.structuredOutput ?? undefined,
             persist,
           },
-          abortScope.exec,
+          repoExec,
         );
         abortScope.throwIfCancelled();
         const verifyDurationMs = Math.round(performance.now() - verifyStartMs);
@@ -1187,7 +1536,7 @@ export function createRemediationRoute(
               creditsUsed: currentCredits,
               persist,
             },
-            abortScope.exec,
+            repoExec,
           );
           abortScope.throwIfCancelled();
           currentCredits = rescue.creditsUsed;
@@ -1214,12 +1563,13 @@ export function createRemediationRoute(
                 runId,
                 workspacePath: ws.workspacePath,
                 plan: ws.plan,
+                ensureDepsInstalled,
                 verifyDownstream: opts.verifyDownstream,
                 copilotOutput: patch.copilotOutput,
                 copilotStructuredOutput: patch.structuredOutput ?? undefined,
                 persist,
               },
-              abortScope.exec,
+              repoExec,
             );
             abortScope.throwIfCancelled();
           }
@@ -1270,7 +1620,7 @@ export function createRemediationRoute(
                 dryRun,
                 persist,
               },
-              abortScope.exec,
+              repoExec,
             );
           } catch (prErr) {
             if (isRunCancelledError(prErr)) {
@@ -1313,7 +1663,7 @@ export function createRemediationRoute(
                 creditsUsed: currentCredits,
                 persist,
               },
-              abortScope.exec,
+              repoExec,
             );
             abortScope.throwIfCancelled();
             currentCredits = rescue.creditsUsed;
@@ -1342,12 +1692,13 @@ export function createRemediationRoute(
                 runId,
                 workspacePath: ws.workspacePath,
                 plan: ws.plan,
+                ensureDepsInstalled,
                 verifyDownstream: opts.verifyDownstream,
                 copilotOutput: patch.copilotOutput,
                 copilotStructuredOutput: patch.structuredOutput ?? undefined,
                 persist,
               },
-              abortScope.exec,
+              repoExec,
             );
             abortScope.throwIfCancelled();
             if (!verify.passed) {
@@ -1371,10 +1722,78 @@ export function createRemediationRoute(
                 dryRun,
                 persist,
               },
-              abortScope.exec,
+              repoExec,
             );
           }
           abortScope.throwIfCancelled();
+
+          let ciChecks: CheckPrCiResult | null = null;
+          let ciRepairAttempt = 0;
+
+          if (!dryRun && pr.prUrl && checkPrCi) {
+            const ciOutcome = await runPrCiCheckAndRepair({
+              runId,
+              plan: ws.plan,
+              targetRepo: ws.targetRepo,
+              workspacePath: ws.workspacePath,
+              remediationBranch: ws.remediationBranch,
+              baseBranch: ws.baseBranch,
+              prUrl: pr.prUrl,
+              commitSha: pr.commitSha,
+              reportPath: pr.artifacts?.prReportPath ?? null,
+              maxCiRepairAttempts,
+              creditBudget,
+              creditsUsed: currentCredits,
+              rescueCreditBudget,
+              enableAiRescue,
+              allowUnrelated403Overrides,
+              ensureDepsInstalled,
+              verifyDownstream: opts.verifyDownstream,
+              persist,
+              ciTimeoutMs,
+              ciPollIntervalMs,
+              ciNoChecksGraceMs,
+              copilotSummary: patch.copilotOutput,
+              upstreamContext: opts.upstreamContext ?? null,
+              changedFiles: verify.changedFiles,
+              patchAttempt: patch.attempt || attempt,
+              repoExec,
+              abortScope,
+            });
+            ciChecks = ciOutcome.ciChecks;
+            ciRepairAttempt = ciOutcome.ciRepairAttempts;
+            currentCredits = ciOutcome.creditsUsed;
+            creditsUsed = ciOutcome.creditsUsed;
+            pr = {
+              ...pr,
+              prUrl: ciOutcome.prUrl,
+              prUpdated: ciOutcome.prUpdated || pr.prUpdated,
+              commitSha: ciOutcome.commitSha,
+              ...(ciOutcome.reportPath
+                ? {
+                    artifacts: {
+                      ...pr.artifacts,
+                      prReportPath: ciOutcome.reportPath,
+                    },
+                  }
+                : {}),
+            };
+            if (!ciOutcome.ok) {
+              return [
+                {
+                  ...(pr as unknown as Record<string, unknown>),
+                  ok: false,
+                  status: "failed",
+                  ciChecks,
+                  ciRepairAttempts: ciRepairAttempt,
+                  creditsUsed: currentCredits,
+                  creditBudget,
+                  reason: ciOutcome.reason,
+                },
+              ];
+            }
+          }
+
           remediationStore?.updateRepo(runId, ws.plan.targetRepo, {
             plan: ws.plan,
             status: "completed",
@@ -1383,7 +1802,7 @@ export function createRemediationRoute(
             prUrl: pr.prUrl,
             reportPath: pr.artifacts?.prReportPath ?? null,
             clearError: true,
-            currentStep: "pr",
+            currentStep: ciChecks ? "ci" : "pr",
             autoFinalize: false,
             event: {
               scope: formatPlanTrackingKey(ws.plan),
@@ -1391,11 +1810,16 @@ export function createRemediationRoute(
               status: "succeeded",
               durationMs: Math.round(performance.now() - prStartMs),
               message: pr.prUrl
-                ? `Draft PR ready: ${pr.prUrl}`
+                ? `Draft PR ready: ${pr.prUrl}${ciChecks ? ` (CI: ${ciChecks.status})` : ""}`
                 : `Dry-run report generated (${pr.remediationBranch})`,
             },
           });
-          return [pr as unknown as Record<string, unknown>];
+          return [
+            {
+              ...(pr as unknown as Record<string, unknown>),
+              ...(ciChecks ? { ciChecks, ciRepairAttempts: ciRepairAttempt } : {}),
+            },
+          ];
         }
 
         if (isFallback) {
@@ -1562,6 +1986,11 @@ export function createRemediationRoute(
           },
         ];
       }
+      } finally {
+        if (npmCacheDir) {
+          await rm(npmCacheDir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
     };
 
     try {
@@ -1619,6 +2048,242 @@ export function createRemediationRoute(
   });
 
   /**
+   * POST /api/remediation/check-ci
+   * Dedicated post-PR GitHub Actions verification & Copilot repair endpoint.
+   * Checks whether any Actions ran on the Draft PR; if any fail, invokes Copilot
+   * CI rescue, re-verifies locally, pushes/updates the PR, and re-checks CI.
+   */
+  route.post("/check-ci", async (c) => {
+    const body = await parseJsonObject(await c.req.text());
+    const runId = typeof body.runId === "string" ? body.runId.trim() : "";
+    if (!runId) {
+      return c.json({ ok: false, error: "Field `runId` is required." }, 400);
+    }
+
+    type StoredWorkspace = PrepareWorkspaceResult & {
+      plan: RemediationPlan;
+    };
+
+    const requestedTargetRepo =
+      typeof body.targetRepo === "string" ? body.targetRepo.trim() : "";
+    let workspace: StoredWorkspace | null = null;
+    if (
+      body.workspace &&
+      typeof body.workspace === "object" &&
+      !Array.isArray(body.workspace)
+    ) {
+      const candidate = body.workspace as Partial<StoredWorkspace>;
+      workspace = {
+        ...(candidate as StoredWorkspace),
+        plan: assertPlan(candidate.plan),
+        targetRepo:
+          typeof candidate.targetRepo === "string" && candidate.targetRepo.trim()
+            ? candidate.targetRepo.trim()
+            : assertPlan(candidate.plan).targetRepo,
+      };
+    } else {
+      if (!requestedTargetRepo) {
+        return c.json(
+          {
+            ok: false,
+            error: "Field `targetRepo` is required when `workspace` is not provided.",
+          },
+          400,
+        );
+      }
+      const stored = await readRunArtifactJson<{ workspaces?: StoredWorkspace[] }>(
+        runId,
+        "workspaces.json",
+      );
+      workspace =
+        stored?.workspaces?.find((w) => w.targetRepo === requestedTargetRepo) ?? null;
+      if (!workspace) {
+        return c.json(
+          {
+            ok: false,
+            error: `Prepared workspace for "${requestedTargetRepo}" not found in run "${runId}".`,
+          },
+          404,
+        );
+      }
+    }
+
+    const slug = formatPlanArtifactSlug(workspace.plan);
+    const storedPr = await readRunArtifactJson<{
+      prUrl?: string | null;
+      commitSha?: string | null;
+      remediationBranch?: string | null;
+      baseBranch?: string | null;
+      prReportPath?: string | null;
+      dryRun?: boolean;
+    }>(runId, `pr-result-${slug}.json`);
+
+    const prUrl =
+      (typeof body.prUrl === "string" && body.prUrl.trim()) ||
+      (typeof storedPr?.prUrl === "string" && storedPr.prUrl.trim()) ||
+      "";
+    if (!prUrl) {
+      return c.json({
+        ok: true,
+        skipped: true,
+        runId,
+        targetRepo: workspace.targetRepo,
+        reason: "No PR URL found to check CI.",
+      });
+    }
+
+    const commitSha =
+      typeof body.commitSha === "string" && body.commitSha.trim()
+        ? body.commitSha.trim()
+        : (storedPr?.commitSha ?? null);
+    const remediationBranch =
+      (typeof body.remediationBranch === "string" && body.remediationBranch.trim()) ||
+      storedPr?.remediationBranch ||
+      workspace.remediationBranch;
+    const baseBranch =
+      (typeof body.baseBranch === "string" && body.baseBranch.trim()) ||
+      storedPr?.baseBranch ||
+      workspace.baseBranch;
+    const reportPath = storedPr?.prReportPath ?? null;
+
+    const maxCiRepairAttempts =
+      typeof body.maxCiRepairAttempts === "number" && body.maxCiRepairAttempts >= 0
+        ? Math.min(Math.floor(body.maxCiRepairAttempts), 5)
+        : 2;
+    const creditBudget =
+      typeof body.creditBudget === "number" && body.creditBudget > 0
+        ? Math.floor(body.creditBudget)
+        : 30;
+    const creditsUsed =
+      typeof body.creditsUsed === "number" && body.creditsUsed >= 0
+        ? body.creditsUsed
+        : 0;
+    const rescueCreditBudget =
+      typeof body.rescueCreditBudget === "number" && body.rescueCreditBudget > 0
+        ? Math.floor(body.rescueCreditBudget)
+        : DEFAULT_RESCUE_CREDIT_BUDGET;
+    const enableAiRescue =
+      typeof body.enableAiRescue === "boolean" ? body.enableAiRescue : true;
+    const allowUnrelated403Overrides =
+      typeof body.allowUnrelated403Overrides === "boolean"
+        ? body.allowUnrelated403Overrides
+        : undefined;
+    const ensureDepsInstalled =
+      typeof body.ensureDepsInstalled === "boolean"
+        ? body.ensureDepsInstalled
+        : process.env.NODE_ENV !== "test";
+    const verifyDownstream = Boolean(body.verifyDownstream);
+    const persist = typeof body.persist === "boolean" ? body.persist : true;
+    const ciTimeoutMs =
+      typeof body.ciTimeoutMs === "number" && body.ciTimeoutMs > 0
+        ? Math.floor(body.ciTimeoutMs)
+        : undefined;
+    const ciPollIntervalMs =
+      typeof body.ciPollIntervalMs === "number" && body.ciPollIntervalMs > 0
+        ? Math.floor(body.ciPollIntervalMs)
+        : undefined;
+    const ciNoChecksGraceMs =
+      typeof body.ciNoChecksGraceMs === "number" && body.ciNoChecksGraceMs >= 0
+        ? Math.floor(body.ciNoChecksGraceMs)
+        : undefined;
+
+    const releaseActivity = runsStore?.trackRunActivity(runId);
+    const abortScope = createAbortScope(runId, c.req.raw.signal);
+    const manifest = resolvePlanManifest(workspace.plan);
+    let npmCacheDir: string | null = null;
+
+    try {
+      abortScope.throwIfCancelled();
+      if (manifest.ecosystem === "npm") {
+        npmCacheDir = await mkdtemp(join(tmpdir(), "taskpilot-npm-cache-"));
+      }
+      const repoExec = npmCacheDir
+        ? bindExecEnv(abortScope.exec, {
+            npm_config_cache: npmCacheDir,
+            NPM_CONFIG_CACHE: npmCacheDir,
+          })
+        : abortScope.exec;
+
+      const ciOutcome = await runPrCiCheckAndRepair({
+        runId,
+        plan: workspace.plan,
+        targetRepo: workspace.targetRepo,
+        workspacePath: workspace.workspacePath,
+        remediationBranch,
+        baseBranch,
+        prUrl,
+        commitSha,
+        reportPath,
+        maxCiRepairAttempts,
+        creditBudget,
+        creditsUsed,
+        rescueCreditBudget,
+        enableAiRescue,
+        allowUnrelated403Overrides,
+        ensureDepsInstalled,
+        verifyDownstream,
+        persist,
+        ciTimeoutMs,
+        ciPollIntervalMs,
+        ciNoChecksGraceMs,
+        repoExec,
+        abortScope,
+      });
+
+      if (ciOutcome.ok) {
+        remediationStore?.updateRepo(runId, workspace.plan.targetRepo, {
+          plan: workspace.plan,
+          status: "completed",
+          remediationBranch,
+          prUrl: ciOutcome.prUrl,
+          reportPath: ciOutcome.reportPath,
+          clearError: true,
+          currentStep: "ci",
+          autoFinalize: false,
+        });
+      }
+
+      return c.json(
+        {
+          ok: ciOutcome.ok,
+          runId,
+          targetRepo: workspace.targetRepo,
+          prUrl: ciOutcome.prUrl,
+          prUpdated: ciOutcome.prUpdated,
+          commitSha: ciOutcome.commitSha,
+          ciChecks: ciOutcome.ciChecks,
+          ciRepairAttempts: ciOutcome.ciRepairAttempts,
+          creditsUsed: ciOutcome.creditsUsed,
+          ...(ciOutcome.reason ? { reason: ciOutcome.reason } : {}),
+        },
+        ciOutcome.ok ? 200 : 422,
+      );
+    } catch (err) {
+      if (isRunCancelledError(err)) {
+        abortScope.markCancelledIfClientAborted();
+        return c.json(
+          {
+            ok: false,
+            cancelled: true,
+            runId,
+            targetRepo: workspace.targetRepo,
+            status: "cancelled",
+            error: err.message,
+          },
+          409,
+        );
+      }
+      throw err;
+    } finally {
+      if (npmCacheDir) {
+        await rm(npmCacheDir, { recursive: true, force: true }).catch(() => {});
+      }
+      abortScope.cleanup();
+      releaseActivity?.();
+    }
+  });
+
+  /**
    * POST /api/remediation/rescue
    * Standalone bounded AI rescue hook (`prepare` | `verify`) with a dedicated credit
    * cap (default 10 credits) bounded by the repository's remaining credit budget.
@@ -1626,10 +2291,13 @@ export function createRemediationRoute(
   route.post("/rescue", async (c) => {
     const body = await parseJsonObject(await c.req.text());
     const plan = assertPlan(body.plan);
-    const stage = body.stage === "prepare" || body.stage === "verify" ? body.stage : null;
+    const stage =
+      body.stage === "prepare" || body.stage === "verify" || body.stage === "ci"
+        ? body.stage
+        : null;
     if (!stage) {
       return c.json(
-        { ok: false, error: "Field `stage` must be 'prepare' or 'verify'." },
+        { ok: false, error: "Field `stage` must be 'prepare', 'verify', or 'ci'." },
         400,
       );
     }

@@ -13,8 +13,12 @@ import { createPreflightRoute } from "./routes/preflight.ts";
 import { createRemediationRoute } from "./routes/remediation.ts";
 import { createUploadsRoute } from "./routes/uploads.ts";
 import { createVulnerabilitiesRoute } from "./routes/vulnerabilities.ts";
+import { createWorkflowsApiRoute } from "./routes/workflows-api.ts";
+import { createWorkflowsUiRoute } from "./routes/workflows-ui.ts";
 import type { CommandRunner } from "../services/remediation/workspace.ts";
 import { isRunCancelledError } from "../shared/exec.ts";
+import { wizRemediationWorkflow } from "../workflow/definitions/wiz-remediation.ts";
+import { WorkflowEngine } from "../workflow/engine.ts";
 
 export interface AppConfig {
   apiToken?: string;
@@ -22,6 +26,8 @@ export interface AppConfig {
   exec?: CommandRunner;
   runsStore?: RunsStore;
   remediationStore?: RemediationStore;
+  workflowEngine?: WorkflowEngine;
+  maxConcurrentWorkflows?: number;
   runsDbPath?: string;
   uploadsDir?: string;
   /** Enables request/response logging to stderr (defaults to true outside tests). */
@@ -89,6 +95,19 @@ export function createApp(config: AppConfig = {}): Hono {
     );
   const remediationStore =
     config.remediationStore ?? new RemediationStore(runsStore);
+  const workflowEngine =
+    config.workflowEngine ??
+    (() => {
+      const engine = new WorkflowEngine({
+        runsStore,
+        invokeEndpoint: (req) => Promise.resolve(app.fetch(req)),
+        apiToken,
+        maxConcurrentRuns: config.maxConcurrentWorkflows ?? 1,
+        enableLogging,
+      });
+      engine.register(wizRemediationWorkflow);
+      return engine;
+    })();
 
   const envStaleMs = Number(process.env.TASKPILOT_STALE_RUN_TIMEOUT_MS);
   const staleRunTimeoutMs =
@@ -184,6 +203,12 @@ export function createApp(config: AppConfig = {}): Hono {
   // Unauthenticated File Uploads UI & API (/uploads, /uploads/files)
   app.route("/uploads", createUploadsRoute({ uploadsDir: config.uploadsDir }));
 
+  // Standalone Workflows Console UI (/workflows)
+  app.route(
+    "/workflows",
+    createWorkflowsUiRoute({ workflowEngine, runsStore }),
+  );
+
   // Optional Bearer token guard for /api/* when TASKPILOT_API_TOKEN is configured
   app.use("/api/*", async (c, next) => {
     if (apiToken) {
@@ -211,6 +236,10 @@ export function createApp(config: AppConfig = {}): Hono {
       remediationStore,
       uploadsDir: config.uploadsDir,
     }),
+  );
+  app.route(
+    "/api/workflows",
+    createWorkflowsApiRoute({ workflowEngine, runsStore }),
   );
 
   app.notFound((c) => {

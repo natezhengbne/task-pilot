@@ -39,3 +39,17 @@ Goal: Resolve the verification failure surgically so the repository passes deter
 3. **Prove it before returning `RECOVERED`**:
    - Re-run the exact failing verification command(s) and inspect output (watch for silent bundler failures like `compiled with N errors` despite exit code `0`).
    - Only return `outcome: "RECOVERED"` once verification genuinely passes.
+
+### 3. `ci` Stage Rescue (Post-PR GitHub Actions Failure)
+
+Goal: Fix the root cause of a failing GitHub Actions check on the Draft PR so the updated commit passes both local verification and CI without weakening security.
+
+1. **Hard rules**:
+   - **Never** revert the target security upgrade (`vulnerablePackage >= fixVersion`).
+   - **Never** disable, skip, or delete CI workflow checks, tests, or linters.
+2. **Diagnose CI-specific failures**:
+   - **Registry HTTP 403 during CI `npm ci`** (e.g. an unrelated stale transitive dependency like `cross-spawn` blocked by JFrog): apply the same ownership-aware 403 policy (`allowUnrelated403Overrides` in Structured Context), upgrade/unblock to the minimal registry-compliant version, regenerate `package-lock.json`, and verify with a clean install.
+   - **CI-only lint / formatting / typecheck / test / Node-version issues**: apply the smallest clean fix and re-run the matching local checks.
+   - **Infrastructure / secret / runner outage** unrelated to code or dependencies: do not make speculative edits; return `outcome: "UNRECOVERABLE"` with the exact CI blocker.
+3. **Prove it locally before returning `RECOVERED`**:
+   - Confirm `package-lock.json` still satisfies the target security fix and local build/lint/test commands pass cleanly.

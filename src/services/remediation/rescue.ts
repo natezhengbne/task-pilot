@@ -13,7 +13,7 @@ export const DEFAULT_REMEDIATION_RESCUE_SKILL_PATH = resolve(
   "../../../skills/npm-remediation-rescue/SKILL.md",
 );
 
-export type AiRescueStage = "prepare" | "verify";
+export type AiRescueStage = "prepare" | "verify" | "ci";
 
 export const AI_RESCUE_OUTCOMES = [
   "RECOVERED",
@@ -150,7 +150,9 @@ export async function runAiRescueHook(
   const goal =
     input.stage === "prepare"
       ? "Diagnose and recover workspace / npm environment setup failure so remediation can proceed cleanly."
-      : "Fix the deterministic verification failure (build / typecheck / test) surgically without reverting the security fix.";
+      : input.stage === "ci"
+        ? "Diagnose and fix the GitHub Actions / PR CI failure surgically without reverting the security fix."
+        : "Fix the deterministic verification failure (build / typecheck / test) surgically without reverting the security fix.";
 
   const constraints =
     input.stage === "prepare"
@@ -158,10 +160,15 @@ export async function runAiRescueHook(
           "Follow the `prepare` Stage Rescue playbook in the skill below.",
           "Do NOT edit business source code during workspace preparation.",
         ]
-      : [
-          "Follow the `verify` Stage Rescue playbook in the skill below.",
-          "Do NOT revert the target security upgrade or disable/skip tests or linters.",
-        ];
+      : input.stage === "ci"
+        ? [
+            "Follow the `ci` Stage Rescue playbook in the skill below.",
+            "Do NOT revert the target security upgrade or disable/skip CI workflows, tests, or linters.",
+          ]
+        : [
+            "Follow the `verify` Stage Rescue playbook in the skill below.",
+            "Do NOT revert the target security upgrade or disable/skip tests or linters.",
+          ];
 
   const slug = `${input.stage}-${input.plan.targetRepo}`;
 

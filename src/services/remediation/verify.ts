@@ -38,6 +38,12 @@ export interface VerifyRemediationInput {
   commands?: string[];
   requireChanges?: boolean;
   verifyLockfile?: boolean;
+  /**
+   * When true for npm workspaces with a `package-lock.json`, runs `npm ci --no-audit --no-fund`
+   * before verification commands if `node_modules/.package-lock.json` is missing, ensuring
+   * every tarball in the lockfile is actually fetched against the active registry.
+   */
+  ensureDepsInstalled?: boolean;
   verifyDownstream?: boolean;
   downstreamRepos?: string[];
   copilotOutput?: string | null;
@@ -672,8 +678,16 @@ export async function verifyRemediationWorkspace(
               detectedScripts: [],
               recommendedVerifyCommands: [],
             };
-    const commandsToRun =
+    const baseCommands =
       input.commands !== undefined ? input.commands : pkgInfo.recommendedVerifyCommands;
+    const needsCleanInstall =
+      Boolean(input.ensureDepsInstalled) &&
+      manifest.ecosystem === "npm" &&
+      existsSync(join(manifestWorkDir, "package-lock.json")) &&
+      !existsSync(join(manifestWorkDir, "node_modules", ".package-lock.json"));
+    const commandsToRun = needsCleanInstall
+      ? ["npm ci --no-audit --no-fund", ...baseCommands]
+      : baseCommands;
 
     for (const cmd of commandsToRun) {
       const trimmed = cmd.trim();

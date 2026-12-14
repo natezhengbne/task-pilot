@@ -389,8 +389,9 @@ export async function prepareRemediationWorkspace(
       );
     }
 
-    // Remove untracked leftovers from previous runs while keeping node_modules intact.
-    const cleanRes = await exec(["git", "clean", "-fd", "-e", "node_modules"], {
+    // Remove untracked leftovers from previous runs and purge cached node_modules
+    // so stale packages never mask corporate registry (e.g. JFrog 403) blocks.
+    const cleanRes = await exec(["git", "clean", "-fd"], {
       cwd: workspacePath,
       timeoutMs: 30_000,
     });
@@ -400,18 +401,17 @@ export async function prepareRemediationWorkspace(
       );
     }
 
-    // If a previous npm install aborted mid-extraction (e.g. JFrog 403 or timeout),
-    // npm never wrote node_modules/.package-lock.json; purge the half-extracted tree
-    // so subsequent incremental installs do not skip corrupted packages.
-    const nodeModulesDir = join(manifestWorkDir, "node_modules");
-    if (
-      existsSync(nodeModulesDir) &&
-      !existsSync(join(nodeModulesDir, ".package-lock.json"))
-    ) {
-      process.stderr.write(
-        `[workspace] removing incomplete node_modules in ${targetRepo}${manifest.manifestDir ? ` (${manifest.manifestDir})` : ""} (missing .package-lock.json — likely interrupted install or 403 abort)\n`,
-      );
-      await rm(nodeModulesDir, { recursive: true, force: true });
+    const nodeModulesDirs = [join(manifestWorkDir, "node_modules")];
+    if (manifestWorkDir !== workspacePath) {
+      nodeModulesDirs.push(join(workspacePath, "node_modules"));
+    }
+    for (const nodeModulesDir of nodeModulesDirs) {
+      if (existsSync(nodeModulesDir)) {
+        process.stderr.write(
+          `[workspace] clearing node_modules in ${targetRepo}${manifest.manifestDir ? ` (${manifest.manifestDir})` : ""} to match clean CI installs\n`,
+        );
+        await rm(nodeModulesDir, { recursive: true, force: true });
+      }
     }
 
     const fetchRes = await exec(
@@ -709,7 +709,7 @@ export async function ensureCleanWorkspaceBranch(
     );
   }
 
-  const cleanRes = await exec(["git", "clean", "-fd", "-e", "node_modules"], {
+  const cleanRes = await exec(["git", "clean", "-fd"], {
     cwd: workspacePath,
     timeoutMs: 30_000,
   });
@@ -717,6 +717,11 @@ export async function ensureCleanWorkspaceBranch(
     throw new Error(
       `Failed to clean workspace ${workspacePath}: ${(cleanRes.stderr || cleanRes.stdout).trim()}`,
     );
+  }
+
+  const rootNodeModules = join(workspacePath, "node_modules");
+  if (existsSync(rootNodeModules)) {
+    await rm(rootNodeModules, { recursive: true, force: true });
   }
 
   if (remediationBranch) {

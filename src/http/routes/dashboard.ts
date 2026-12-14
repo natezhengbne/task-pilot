@@ -1063,6 +1063,7 @@ function renderRunsListPage(runs: DashboardRunSummary[]): string {
       <div class="brand">
         <span class="brand-dot"></span>
         <h1>TaskPilot Runs</h1>
+        <a class="nav-tab" href="/workflows" style="border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text);margin-left:8px">Workflows ↗</a>
       </div>
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
         <span id="runs-total-credits" class="pill mono credit-pill">AI Credits: ${totalAllCredits}</span>

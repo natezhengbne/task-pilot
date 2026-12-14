@@ -697,7 +697,10 @@ describe("http/remediation", () => {
       expect(commands.some((c) => c[0] === "gh" && c[1] === "repo" && c[2] === "clone")).toBe(true);
       expect(commands.some((c) => c[0] === "npm" && c[1] === "install")).toBe(false);
 
-      // 2nd run: cache hit (no gh repo clone, preserves node_modules, still defers npm install by default)
+      // 2nd run: cache hit (no gh repo clone, clears cached node_modules, still defers npm install by default)
+      const cachedNodeModules = join(firstBody.workspaces[0]!.workspacePath, "node_modules");
+      await mkdir(cachedNodeModules, { recursive: true });
+      await Bun.write(join(cachedNodeModules, ".package-lock.json"), "{}");
       commands.length = 0;
       const secondRes = await app.request("/api/remediation/workspaces/prepare", {
         method: "POST",
@@ -716,7 +719,8 @@ describe("http/remediation", () => {
       expect(secondBody.workspaces[0]?.depsInstalled).toBe(false);
       expect(secondBody.workspaces[0]?.workspacePath).toBe(firstBody.workspaces[0]?.workspacePath);
       expect(commands.some((c) => c[0] === "gh" && c[1] === "repo" && c[2] === "clone")).toBe(false);
-      expect(commands.some((c) => c[0] === "git" && c[1] === "clean" && c.includes("node_modules"))).toBe(true);
+      expect(commands.some((c) => c[0] === "git" && c[1] === "clean" && c[2] === "-fd")).toBe(true);
+      expect(await Bun.file(join(cachedNodeModules, ".package-lock.json")).exists()).toBe(false);
       expect(commands.some((c) => c[0] === "git" && c[1] === "fetch")).toBe(true);
       expect(commands.some((c) => c[0] === "npm" && c[1] === "install")).toBe(false);
 
@@ -1792,7 +1796,7 @@ describe("http/remediation", () => {
       expect(res.resetPerformed).toBe(true);
       expect(res.previousBranch).toBe("fix/vuln-batch-5pkgs-stale");
       expect(gitCommands).toContain("git reset --hard");
-      expect(gitCommands).toContain("git clean -fd -e node_modules");
+      expect(gitCommands).toContain("git clean -fd");
       expect(gitCommands).toContain(
         "git checkout -B fix/vuln-ws-7-5-14-5156d92a origin/main",
       );
@@ -2620,6 +2624,502 @@ describe("http/remediation", () => {
       expect(body.passed).toBe(false);
       expect(body.commands[0]?.passed).toBe(false);
       expect(body.commands[0]?.stderrTail).toContain("AI silent-failure review");
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("POST /api/remediation/run-repo isolates npm_config_cache, checks PR GitHub Actions, and repairs failing CI with Copilot", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "task-pilot-ci-repair-"));
+    const observedCacheDirs: string[] = [];
+    const executedCommands: string[] = [];
+    let ciPollCount = 0;
+    let prCreateCount = 0;
+    let prEditCount = 0;
+    let copilotCallCount = 0;
+    let ciRescueSaw403Log = false;
+
+    try {
+      await Bun.write(
+        join(tempDir, "package.json"),
+        JSON.stringify({
+          name: "consumer-app",
+          scripts: { build: "echo build-ok" },
+        }),
+      );
+      await Bun.write(
+        join(tempDir, "package-lock.json"),
+        JSON.stringify({
+          lockfileVersion: 3,
+          packages: {
+            "": { name: "consumer-app" },
+            "node_modules/shell-quote": { version: "1.11.0" },
+          },
+        }),
+      );
+
+      const consumerPlan: RemediationPlan = {
+        ...samplePlan,
+        targetRepo: "acme-org/consumer-app",
+        ownership: "consumer-repo",
+        consumers: [],
+        rootComponents: [],
+      };
+
+      const app = createApp({
+        exec: async (cmd, options) => {
+          executedCommands.push(cmd.join(" "));
+          if (options?.env?.npm_config_cache) {
+            observedCacheDirs.push(options.env.npm_config_cache);
+          }
+
+          if (cmd[0] === "copilot") {
+            copilotCallCount += 1;
+            const promptArg = cmd[cmd.indexOf("-p") + 1] ?? "";
+            if (copilotCallCount === 1) {
+              return {
+                exitCode: 0,
+                stdout: [
+                  "Upgraded shell-quote.",
+                  "```json",
+                  JSON.stringify({
+                    status: "LOCKFILE_REFRESHED",
+                    impactScope: "BUILD_OR_DEV",
+                    repository: "acme-org/consumer-app",
+                    vulnerablePackage: "shell-quote",
+                    changedFiles: ["package-lock.json"],
+                    validation: {
+                      build: "passed",
+                      tests: "not_configured",
+                      dependencyCheck: "passed",
+                    },
+                    downstreamUpdateRequired: false,
+                    prReady: true,
+                    reason: "Refreshed lockfile.",
+                  }),
+                  "```",
+                ].join("\n"),
+                stderr: "",
+                timedOut: false,
+              };
+            }
+            // 2nd copilot call: CI stage rescue
+            if (promptArg.includes("cross-spawn-7.0.6.tgz") && promptArg.includes("403")) {
+              ciRescueSaw403Log = true;
+            }
+            return {
+              exitCode: 0,
+              stdout: [
+                "Fixed cross-spawn 403 in lockfile.",
+                "```json",
+                JSON.stringify({
+                  outcome: "RECOVERED",
+                  summary: "Updated cross-spawn to JFrog-compliant version and verified npm ci.",
+                }),
+                "```",
+              ].join("\n"),
+              stderr: "",
+              timedOut: false,
+            };
+          }
+
+          if (cmd[0] === "git" && cmd[1] === "status") {
+            return { exitCode: 0, stdout: " M package-lock.json\n", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "git" && cmd[1] === "rev-parse" && cmd[2] === "HEAD") {
+            return {
+              exitCode: 0,
+              stdout: prCreateCount === 0 ? "sha-initial-111\n" : "sha-repaired-222\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
+            return {
+              exitCode: 0,
+              stdout:
+                prCreateCount === 0
+                  ? "[]"
+                  : JSON.stringify([{ url: "https://github.com/acme-org/consumer-app/pull/42", number: 42 }]),
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "create") {
+            prCreateCount += 1;
+            return {
+              exitCode: 0,
+              stdout: "https://github.com/acme-org/consumer-app/pull/42\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "edit") {
+            prEditCount += 1;
+            return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "view") {
+            ciPollCount += 1;
+            // First poll: pending -> Second poll: FAILED -> Third poll (after repair): SUCCESS
+            if (ciPollCount === 1) {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  headRefOid: "sha-initial-111",
+                  statusCheckRollup: [
+                    {
+                      __typename: "CheckRun",
+                      name: "build-and-test",
+                      workflowName: "CI",
+                      status: "IN_PROGRESS",
+                      conclusion: null,
+                      detailsUrl: "https://github.com/acme-org/consumer-app/actions/runs/9001/job/1",
+                    },
+                  ],
+                }),
+                stderr: "",
+                timedOut: false,
+              };
+            }
+            if (ciPollCount === 2) {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  headRefOid: "sha-initial-111",
+                  statusCheckRollup: [
+                    {
+                      __typename: "CheckRun",
+                      name: "build-and-test",
+                      workflowName: "CI",
+                      status: "COMPLETED",
+                      conclusion: "FAILURE",
+                      detailsUrl: "https://github.com/acme-org/consumer-app/actions/runs/9001/job/1",
+                    },
+                  ],
+                }),
+                stderr: "",
+                timedOut: false,
+              };
+            }
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                headRefOid: "sha-repaired-222",
+                statusCheckRollup: [
+                  {
+                    __typename: "CheckRun",
+                    name: "build-and-test",
+                    workflowName: "CI",
+                    status: "COMPLETED",
+                    conclusion: "SUCCESS",
+                    detailsUrl: "https://github.com/acme-org/consumer-app/actions/runs/9002/job/2",
+                  },
+                ],
+              }),
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "run" && cmd[2] === "view") {
+            return {
+              exitCode: 0,
+              stdout: "npm error 403 403 Forbidden - GET https://jfrog.local/artifactory/api/npm/cross-spawn/-/cross-spawn-7.0.6.tgz\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+        },
+        enableLogging: false,
+      });
+
+      const res = await app.request("/api/remediation/run-repo", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId: "test-ci-repair",
+          phase: "Phase 3 - Full Remediation + Draft PR",
+          ensureDepsInstalled: true,
+          checkPrCi: true,
+          maxCiRepairAttempts: 2,
+          ciPollIntervalMs: 5,
+          ciNoChecksGraceMs: 10,
+          persist: false,
+          workspace: {
+            runId: "test-ci-repair",
+            targetRepo: "acme-org/consumer-app",
+            baseBranch: "main",
+            remediationBranch: "fix/vuln-shell-quote-1-11-0-test",
+            workspacePath: tempDir,
+            cacheHit: false,
+            depsInstalled: false,
+            installDurationMs: 0,
+            packageName: "consumer-app",
+            detectedScripts: ["build"],
+            recommendedVerifyCommands: ["npm run build"],
+            plan: consumerPlan,
+          },
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        ok: boolean;
+        results: Array<{
+          ok: boolean;
+          prUrl: string;
+          prUpdated: boolean;
+          ciRepairAttempts: number;
+          ciChecks: { status: string; ok: boolean };
+        }>;
+      };
+      expect(body.ok).toBe(true);
+      expect(body.results[0]?.prUrl).toBe("https://github.com/acme-org/consumer-app/pull/42");
+      expect(body.results[0]?.prUpdated).toBe(true);
+      expect(body.results[0]?.ciRepairAttempts).toBe(1);
+      expect(body.results[0]?.ciChecks?.status).toBe("passed");
+      expect(ciRescueSaw403Log).toBe(true);
+      expect(prCreateCount).toBe(1);
+      expect(prEditCount).toBe(1);
+      // Verify isolated npm_config_cache was injected and npm ci guard ran
+      expect(observedCacheDirs.length).toBeGreaterThan(0);
+      expect(observedCacheDirs[0]).toContain("taskpilot-npm-cache-");
+      expect(executedCommands.some((c) => c.includes("npm ci --no-audit --no-fund"))).toBe(true);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("POST /api/remediation/run-repo completes cleanly when PR has no GitHub Actions checks", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "task-pilot-ci-none-"));
+    try {
+      await Bun.write(
+        join(tempDir, "package.json"),
+        JSON.stringify({ name: "consumer-app", scripts: {} }),
+      );
+      await Bun.write(
+        join(tempDir, "package-lock.json"),
+        JSON.stringify({
+          lockfileVersion: 3,
+          packages: {
+            "": { name: "consumer-app" },
+            "node_modules/shell-quote": { version: "1.11.0" },
+          },
+        }),
+      );
+
+      const consumerPlan: RemediationPlan = {
+        ...samplePlan,
+        targetRepo: "acme-org/consumer-app",
+        ownership: "consumer-repo",
+        consumers: [],
+        rootComponents: [],
+      };
+
+      const app = createApp({
+        exec: async (cmd) => {
+          if (cmd[0] === "git" && cmd[1] === "status") {
+            return { exitCode: 0, stdout: " M package-lock.json\n", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
+            return { exitCode: 0, stdout: "[]", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "create") {
+            return {
+              exitCode: 0,
+              stdout: "https://github.com/acme-org/consumer-app/pull/43\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "view") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ headRefOid: "abc123", statusCheckRollup: [] }),
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+        },
+        enableLogging: false,
+      });
+
+      const res = await app.request("/api/remediation/run-repo", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId: "test-ci-none",
+          phase: "Phase 3 - Full Remediation + Draft PR",
+          checkPrCi: true,
+          ciPollIntervalMs: 5,
+          ciNoChecksGraceMs: 10,
+          persist: false,
+          workspace: {
+            runId: "test-ci-none",
+            targetRepo: "acme-org/consumer-app",
+            baseBranch: "main",
+            remediationBranch: "fix/vuln-shell-quote-1-11-0-none",
+            workspacePath: tempDir,
+            cacheHit: false,
+            depsInstalled: false,
+            installDurationMs: 0,
+            packageName: "consumer-app",
+            detectedScripts: [],
+            recommendedVerifyCommands: [],
+            plan: consumerPlan,
+          },
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        ok: boolean;
+        results: Array<{
+          prUrl: string;
+          ciChecks: { status: string; ok: boolean };
+        }>;
+      };
+      expect(body.ok).toBe(true);
+      expect(body.results[0]?.prUrl).toBe("https://github.com/acme-org/consumer-app/pull/43");
+      expect(body.results[0]?.ciChecks?.status).toBe("no_checks");
+      expect(body.results[0]?.ciChecks?.ok).toBe(true);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("POST /api/remediation/check-ci verifies PR GitHub Actions independently and repairs failures via Copilot", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "task-pilot-check-ci-endpoint-"));
+    let poll = 0;
+    let editCalled = false;
+    try {
+      await Bun.write(
+        join(tempDir, "package.json"),
+        JSON.stringify({ name: "consumer-app", scripts: {} }),
+      );
+      await Bun.write(
+        join(tempDir, "package-lock.json"),
+        JSON.stringify({
+          lockfileVersion: 3,
+          packages: {
+            "": { name: "consumer-app" },
+            "node_modules/shell-quote": { version: "1.11.0" },
+          },
+        }),
+      );
+
+      const consumerPlan: RemediationPlan = {
+        ...samplePlan,
+        targetRepo: "acme-org/consumer-app",
+        ownership: "consumer-repo",
+        consumers: [],
+        rootComponents: [],
+      };
+
+      const app = createApp({
+        exec: async (cmd) => {
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "view") {
+            poll += 1;
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                headRefOid: poll === 1 ? "sha-1" : "sha-2",
+                statusCheckRollup: [
+                  {
+                    __typename: "CheckRun",
+                    name: "ci-build",
+                    workflowName: "CI",
+                    status: "COMPLETED",
+                    conclusion: poll === 1 ? "FAILURE" : "SUCCESS",
+                    detailsUrl: `https://github.com/acme-org/consumer-app/actions/runs/${8000 + poll}/job/1`,
+                  },
+                ],
+              }),
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "run" && cmd[2] === "view") {
+            return {
+              exitCode: 0,
+              stdout: "npm error 403 Forbidden - cross-spawn-7.0.6.tgz\n",
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "copilot") {
+            return {
+              exitCode: 0,
+              stdout: '```json\n{"outcome":"RECOVERED","summary":"Fixed CI 403 blocker"}\n```',
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "git" && cmd[1] === "status") {
+            return { exitCode: 0, stdout: " M package-lock.json\n", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "git" && cmd[1] === "rev-parse" && cmd[2] === "HEAD") {
+            return { exitCode: 0, stdout: "sha-2\n", stderr: "", timedOut: false };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([{ url: "https://github.com/acme-org/consumer-app/pull/99", number: 99 }]),
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "edit") {
+            editCalled = true;
+            return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+          }
+          return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+        },
+        enableLogging: false,
+      });
+
+      const res = await app.request("/api/remediation/check-ci", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId: "test-check-ci-endpoint",
+          targetRepo: "acme-org/consumer-app",
+          prUrl: "https://github.com/acme-org/consumer-app/pull/99",
+          commitSha: "sha-1",
+          maxCiRepairAttempts: 2,
+          ciPollIntervalMs: 5,
+          ciNoChecksGraceMs: 10,
+          persist: false,
+          workspace: {
+            runId: "test-check-ci-endpoint",
+            targetRepo: "acme-org/consumer-app",
+            baseBranch: "main",
+            remediationBranch: "fix/vuln-shell-quote-1-11-0-checkci",
+            workspacePath: tempDir,
+            cacheHit: false,
+            depsInstalled: false,
+            installDurationMs: 0,
+            packageName: "consumer-app",
+            detectedScripts: [],
+            recommendedVerifyCommands: [],
+            plan: consumerPlan,
+          },
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        ok: boolean;
+        prUpdated: boolean;
+        ciRepairAttempts: number;
+        ciChecks: { status: string };
+      };
+      expect(body.ok).toBe(true);
+      expect(body.prUpdated).toBe(true);
+      expect(body.ciRepairAttempts).toBe(1);
+      expect(body.ciChecks.status).toBe("passed");
+      expect(editCalled).toBe(true);
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
