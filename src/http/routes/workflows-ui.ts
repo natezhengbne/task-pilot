@@ -152,27 +152,21 @@ function renderWorkflowsPage(): string {
 
     .main {
       padding: 24px 28px 64px;
-      max-width: 1280px;
       width: 100%;
+      min-width: 0;
     }
     .main-header {
       display: flex;
-      align-items: flex-start;
+      align-items: center;
       justify-content: space-between;
       gap: 16px;
       flex-wrap: wrap;
-      margin-bottom: 20px;
+      margin-bottom: 18px;
     }
     .main-header h2 {
-      margin: 0 0 4px 0;
+      margin: 0;
       font-size: 20px;
       font-weight: 600;
-    }
-    .main-header p {
-      margin: 0;
-      color: var(--muted);
-      font-size: 13.5px;
-      max-width: 720px;
     }
 
     .btn {
@@ -283,62 +277,132 @@ function renderWorkflowsPage(): string {
       font-size: 12.5px;
     }
 
-    /* Dagu-style Steps DAG */
+    /* Dagu-style Steps DAG (serpentine flex rows, no horizontal scrollbar) */
     .steps-track {
       display: flex;
+      flex-direction: column;
+      width: 100%;
+      max-width: 100%;
+      padding: 4px 0 6px;
+    }
+    .steps-row {
+      display: flex;
       align-items: stretch;
-      gap: 8px;
-      overflow-x: auto;
-      padding: 4px 2px 8px;
+      justify-content: flex-start;
+      width: 100%;
+      max-width: 100%;
+    }
+    .steps-row.row-reverse {
+      flex-direction: row-reverse;
     }
     .step-arrow {
+      flex: 0 0 28px;
+      width: 28px;
       display: flex;
       align-items: center;
-      color: var(--border-strong);
-      font-size: 16px;
+      justify-content: center;
+      color: #8ea6cc;
+      font-size: 18px;
+      font-weight: 700;
       user-select: none;
+      transition: color 0.15s ease;
+    }
+    .step-arrow.st-completed, .steps-turn-arrow.st-completed { color: var(--green); }
+    .step-arrow.st-running, .steps-turn-arrow.st-running { color: var(--blue); }
+    .step-arrow.st-failed, .steps-turn-arrow.st-failed { color: var(--red); }
+    .steps-turn {
+      display: flex;
+      width: 100%;
+      height: 28px;
+    }
+    .steps-turn.turn-right {
+      justify-content: flex-end;
+    }
+    .steps-turn.turn-left {
+      justify-content: flex-start;
+    }
+    .steps-turn-arrow {
+      flex: 0 0 calc((100% - (var(--cols, 4) - 1) * 28px) / var(--cols, 4));
+      width: calc((100% - (var(--cols, 4) - 1) * 28px) / var(--cols, 4));
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #8ea6cc;
+      font-size: 18px;
+      font-weight: 700;
+      user-select: none;
+      transition: color 0.15s ease;
     }
     .step-node {
-      min-width: 155px;
-      max-width: 210px;
+      flex: 0 0 calc((100% - (var(--cols, 4) - 1) * 28px) / var(--cols, 4));
+      max-width: calc((100% - (var(--cols, 4) - 1) * 28px) / var(--cols, 4));
+      min-width: 0;
+      overflow: hidden;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 9px;
-      padding: 10px 12px;
+      border-radius: 10px;
+      padding: 12px 14px;
       cursor: pointer;
       display: flex;
       flex-direction: column;
-      gap: 5px;
-      transition: border-color 0.15s ease, background 0.15s ease;
+      gap: 6px;
+      transition: border-color 0.15s ease, background 0.15s ease, transform 0.15s ease;
     }
-    .step-node:hover { border-color: var(--border-strong); background: var(--surface-hover); }
+    .step-node:hover {
+      border-color: var(--border-strong);
+      background: var(--surface-hover);
+      transform: translateY(-1px);
+    }
     .step-node.selected { border-color: var(--blue); box-shadow: 0 0 0 1px var(--blue); }
-    .step-node.st-running { border-color: var(--blue); }
+    .step-node.st-running { border-color: var(--blue); box-shadow: 0 0 0 1px rgba(79, 143, 247, 0.3); }
     .step-node.st-completed { border-color: rgba(52, 211, 153, 0.45); }
     .step-node.st-failed { border-color: rgba(248, 113, 113, 0.55); }
     .step-node-top {
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: space-between;
-      gap: 6px;
+      gap: 8px;
+      min-width: 0;
     }
-    .step-node-name { font-size: 13px; font-weight: 600; }
+    .step-node-top .badge {
+      flex-shrink: 0;
+    }
+    .step-node-name {
+      font-size: 13.5px;
+      font-weight: 600;
+      line-height: 1.3;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
     .step-node-desc {
-      font-size: 11px;
+      font-size: 12px;
       color: var(--muted);
-      font-family: var(--mono);
+      line-height: 1.4;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+      min-width: 0;
     }
     .step-node-foot {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      font-size: 11px;
+      gap: 8px;
+      font-size: 11.5px;
       color: var(--muted);
       margin-top: auto;
-      padding-top: 2px;
+      padding-top: 4px;
+      min-width: 0;
+    }
+    .step-node-idx {
+      font-family: var(--mono);
+      font-size: 11px;
+      opacity: 0.8;
+      white-space: nowrap;
+    }
+    .step-node-dur {
+      flex-shrink: 0;
+      white-space: nowrap;
     }
 
     .step-inspector {
@@ -422,10 +486,7 @@ function renderWorkflowsPage(): string {
 
     <main class="main">
       <div class="main-header">
-        <div>
-          <h2 id="wf-title">Loading...</h2>
-          <p id="wf-desc"></p>
-        </div>
+        <h2 id="wf-title">Loading...</h2>
         <div style="display:flex;gap:8px;align-items:center">
           <button id="toggle-trigger-btn" type="button" class="btn btn-primary">Run Workflow</button>
         </div>
@@ -590,11 +651,9 @@ function renderWorkflowsPage(): string {
       const wf = getWorkflow();
       if (!wf) {
         $("wf-title").textContent = "No workflows registered";
-        $("wf-desc").textContent = "";
         return;
       }
       $("wf-title").textContent = wf.name;
-      $("wf-desc").textContent = wf.description || "";
     }
 
     function renderField(p) {
@@ -669,25 +728,71 @@ function renderWorkflowsPage(): string {
       }
 
       const track = $("steps-track");
-      const parts = [];
-      wf.steps.forEach((spec, idx) => {
-        if (idx > 0) parts.push('<div class="step-arrow">→</div>');
-        const live = stepById.get(spec.id);
-        const st = live ? live.status : "pending";
-        const sel = selectedStepId === spec.id ? " selected" : "";
-        parts.push(
-          '<div class="step-node st-' + esc(st) + sel + '" data-step="' + esc(spec.id) + '">' +
-            '<div class="step-node-top">' +
-              '<span class="step-node-name">' + esc(spec.name) + '</span>' +
-              '<span class="badge b-' + esc(st) + '">' + esc(st) + '</span>' +
-            '</div>' +
-            '<div class="step-node-desc" title="' + esc(spec.description || spec.id) + '">' + esc(spec.description || spec.id) + '</div>' +
-            '<div class="step-node-foot">' +
-              '<span class="mono">' + esc(spec.id) + '</span>' +
-              '<span class="mono">' + esc(live ? fmtMs(live.durationMs) : "-") + '</span>' +
-            '</div>' +
-          '</div>'
+      const trackWidth = track.clientWidth || 960;
+      const minCardWidth = 220;
+      const arrowWidth = 28;
+      const cols = Math.max(
+        1,
+        Math.min(
+          wf.steps.length || 1,
+          Math.floor((trackWidth + arrowWidth) / (minCardWidth + arrowWidth)),
+        ),
+      );
+      track.style.setProperty("--cols", String(cols));
+      track.dataset.cols = String(cols);
+
+      const rows = [];
+      for (let i = 0; i < wf.steps.length; i += cols) {
+        rows.push(
+          wf.steps.slice(i, i + cols).map((spec, offset) => ({
+            spec,
+            stepIndex: i + offset + 1,
+          })),
         );
+      }
+
+      const statusOf = (spec) => {
+        const live = stepById.get(spec.id);
+        return live ? live.status : "pending";
+      };
+
+      const parts = [];
+      rows.forEach((rowSteps, rowIdx) => {
+        const isReverse = rowIdx % 2 === 1;
+        if (rowIdx > 0) {
+          const prevRow = rows[rowIdx - 1];
+          const prevLastStatus = statusOf(prevRow[prevRow.length - 1].spec);
+          const turnSide = isReverse ? "turn-right" : "turn-left";
+          parts.push(
+            '<div class="steps-turn ' + turnSide + '"><div class="steps-turn-arrow st-' + esc(prevLastStatus) + '">↓</div></div>',
+          );
+        }
+        parts.push('<div class="steps-row' + (isReverse ? " row-reverse" : "") + '">');
+        rowSteps.forEach(({ spec, stepIndex }, colIdx) => {
+          if (colIdx > 0) {
+            const prevStatus = statusOf(rowSteps[colIdx - 1].spec);
+            parts.push('<div class="step-arrow st-' + esc(prevStatus) + '">' + (isReverse ? "←" : "→") + '</div>');
+          }
+          const live = stepById.get(spec.id);
+          const st = live ? live.status : "pending";
+          const sel = selectedStepId === spec.id ? " selected" : "";
+          const desc = (spec.description || "").trim();
+          const showDesc = desc && !/^(GET|POST|PUT|PATCH|DELETE)\\s+\\//i.test(desc);
+          parts.push(
+            '<div class="step-node st-' + esc(st) + sel + '" data-step="' + esc(spec.id) + '">' +
+              '<div class="step-node-top">' +
+                '<span class="step-node-name" title="' + esc(spec.name) + '">' + esc(spec.name) + '</span>' +
+                '<span class="badge b-' + esc(st) + '">' + esc(st) + '</span>' +
+              '</div>' +
+              (showDesc ? '<div class="step-node-desc" title="' + esc(desc) + '">' + esc(desc) + '</div>' : '') +
+              '<div class="step-node-foot">' +
+                '<span class="step-node-idx">Step ' + stepIndex + '</span>' +
+                '<span class="mono step-node-dur">' + esc(live ? fmtMs(live.durationMs) : "-") + '</span>' +
+              '</div>' +
+            '</div>'
+          );
+        });
+        parts.push('</div>');
       });
       track.innerHTML = parts.join("");
 
@@ -810,6 +915,24 @@ function renderWorkflowsPage(): string {
     });
 
     $("refresh-btn").addEventListener("click", () => loadData(true));
+
+    if (typeof ResizeObserver !== "undefined") {
+      const stepsTrackEl = $("steps-track");
+      if (stepsTrackEl) {
+        new ResizeObserver(() => {
+          const wf = getWorkflow();
+          if (!wf) return;
+          const width = stepsTrackEl.clientWidth || 960;
+          const nextCols = Math.max(
+            1,
+            Math.min(wf.steps.length || 1, Math.floor((width + 28) / (220 + 28))),
+          );
+          if (String(nextCols) !== stepsTrackEl.dataset.cols) {
+            renderSteps();
+          }
+        }).observe(stepsTrackEl);
+      }
+    }
 
     $("trigger-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();

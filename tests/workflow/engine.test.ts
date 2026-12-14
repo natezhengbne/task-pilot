@@ -331,6 +331,9 @@ describe("workflow/engine & wiz-remediation", () => {
       const html = await uiRes.text();
       expect(html).toContain("TaskPilot Workflows");
       expect(html).toContain("Steps Pipeline");
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      expect(scriptMatch?.[1]).toBeTruthy();
+      expect(() => new Function(scriptMatch![1]!)).not.toThrow();
 
       // /api/workflows enforces Bearer token
       const unauth = await app.request("/api/workflows");
