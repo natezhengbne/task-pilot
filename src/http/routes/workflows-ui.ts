@@ -550,12 +550,19 @@ function renderWorkflowsPage(): string {
     const qs = new URLSearchParams(window.location.search);
 
     let workflows = [];
+    let allRuns = [];
     let uploadedFiles = [];
     let selectedWorkflowId = qs.get("workflow") || "";
     let selectedRunId = qs.get("run") || "";
     let selectedStepId = "";
     let activeSnapshot = null;
     let sseSource = null;
+    let sseRunId = "";
+    let snapshotFetchSeq = 0;
+
+    function isRunActive(status) {
+      return status === "running" || status === "queued";
+    }
 
     function esc(s) {
       return String(s ?? "")
@@ -602,28 +609,29 @@ function renderWorkflowsPage(): string {
       }
     }
 
-    async function loadData(preserveSelection = true) {
+    async function loadData(preserveSelection = true, options = {}) {
+      const reconnect = options.reconnect !== false;
+      const forceSnapshot = Boolean(options.forceSnapshot);
       const res = await fetch("/workflows/api/list");
       if (!res.ok) return;
       const data = await res.json();
       workflows = data.workflows || [];
+      allRuns = data.runs || [];
       if (!selectedWorkflowId || !workflows.some((w) => w.id === selectedWorkflowId)) {
         selectedWorkflowId = workflows[0]?.id || "";
       }
       renderSidebar();
       renderHeader();
-      renderExecutions(data.runs || []);
 
-      const wfRuns = (data.runs || []).filter((r) => r.workflowId === selectedWorkflowId);
+      const wfRuns = allRuns.filter((r) => r.workflowId === selectedWorkflowId);
       if (!preserveSelection || !selectedRunId || !wfRuns.some((r) => r.runId === selectedRunId)) {
         selectedRunId = wfRuns[0]?.runId || "";
       }
-      if (selectedRunId) {
-        connectRunStream(selectedRunId);
-      } else {
-        closeStream();
-        activeSnapshot = null;
-        renderSteps();
+      renderExecutions(allRuns);
+
+      if (reconnect) {
+        const selectedRun = wfRuns.find((r) => r.runId === selectedRunId) || null;
+        syncSelectedRun(selectedRun, { forceSnapshot });
       }
     }
 
@@ -855,10 +863,12 @@ function renderWorkflowsPage(): string {
       }).join("");
 
       tbody.querySelectorAll("tr.exec-row").forEach((tr) => {
-        tr.addEventListener("click", () => {
+        tr.addEventListener("click", (ev) => {
+          if (ev.target && ev.target.closest("a, button")) return;
           selectedRunId = tr.dataset.run;
           selectedStepId = "";
-          connectRunStream(selectedRunId);
+          const run = allRuns.find((r) => r.runId === selectedRunId) || null;
+          syncSelectedRun(run, { forceSnapshot: true });
           tbody.querySelectorAll("tr.exec-row").forEach((row) =>
             row.classList.toggle("selected", row.dataset.run === selectedRunId)
           );
@@ -878,22 +888,80 @@ function renderWorkflowsPage(): string {
         sseSource.close();
         sseSource = null;
       }
+      sseRunId = "";
+    }
+
+    async function fetchRunSnapshot(runId) {
+      const seq = ++snapshotFetchSeq;
+      try {
+        const res = await fetch("/workflows/api/runs/" + encodeURIComponent(runId));
+        if (seq !== snapshotFetchSeq || selectedRunId !== runId) return;
+        if (!res.ok) {
+          activeSnapshot = null;
+          renderSteps();
+          return;
+        }
+        const data = await res.json();
+        if (seq !== snapshotFetchSeq || selectedRunId !== runId) return;
+        activeSnapshot = data;
+        renderSteps();
+      } catch {
+        // Ignore transient fetch errors
+      }
+    }
+
+    function syncSelectedRun(run, options = {}) {
+      const forceSnapshot = Boolean(options.forceSnapshot);
+      if (!selectedRunId) {
+        closeStream();
+        activeSnapshot = null;
+        renderSteps();
+        return;
+      }
+      if (run && !isRunActive(run.status)) {
+        closeStream();
+        if (
+          forceSnapshot ||
+          !activeSnapshot ||
+          activeSnapshot.run?.runId !== selectedRunId ||
+          activeSnapshot.run?.updatedAt !== run.updatedAt
+        ) {
+          void fetchRunSnapshot(selectedRunId);
+        }
+        return;
+      }
+      if (!forceSnapshot && sseSource && sseRunId === selectedRunId && sseSource.readyState !== 2) {
+        return;
+      }
+      connectRunStream(selectedRunId);
     }
 
     function connectRunStream(runId) {
       closeStream();
-      sseSource = new EventSource("/workflows/runs/" + encodeURIComponent(runId) + "/stream");
-      sseSource.addEventListener("snapshot", (ev) => {
+      sseRunId = runId;
+      const source = new EventSource("/workflows/runs/" + encodeURIComponent(runId) + "/stream");
+      sseSource = source;
+      source.addEventListener("snapshot", (ev) => {
+        if (sseSource !== source) return;
         try {
           activeSnapshot = JSON.parse(ev.data);
           renderSteps();
         } catch {}
       });
-      sseSource.addEventListener("done", () => {
+      source.addEventListener("done", () => {
+        if (sseSource !== source) return;
         closeStream();
-        loadData(true);
+        void loadData(true, { reconnect: false });
+      });
+      source.addEventListener("not_found", () => {
+        if (sseSource !== source) return;
+        closeStream();
+        activeSnapshot = null;
+        renderSteps();
       });
     }
+
+    window.addEventListener("beforeunload", closeStream);
 
     async function cancelRun(runId) {
       await fetch("/workflows/api/runs/" + encodeURIComponent(runId) + "/cancel", {
@@ -914,7 +982,7 @@ function renderWorkflowsPage(): string {
       $("trigger-card").classList.add("hidden");
     });
 
-    $("refresh-btn").addEventListener("click", () => loadData(true));
+    $("refresh-btn").addEventListener("click", () => loadData(true, { forceSnapshot: true }));
 
     if (typeof ResizeObserver !== "undefined") {
       const stepsTrackEl = $("steps-track");
@@ -1007,6 +1075,18 @@ export function createWorkflowsUiRoute(deps: WorkflowsUiRouteDeps): Hono {
       runs: runsStore.listRuns(50),
       queueDepth: workflowEngine.getQueueDepth(),
       activeCount: workflowEngine.getActiveCount(),
+    });
+  });
+
+  route.get("/api/runs/:runId", (c) => {
+    const runId = c.req.param("runId").trim();
+    const snapshot = runsStore.getRunSnapshot(runId);
+    if (!snapshot) {
+      return c.json({ ok: false, error: `Run '${runId}' not found.` }, 404);
+    }
+    return c.json({
+      ok: true,
+      ...snapshot,
     });
   });
 

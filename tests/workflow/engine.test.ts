@@ -377,6 +377,26 @@ describe("workflow/engine & wiz-remediation", () => {
       expect(snapData.run.status).toBe("completed");
       expect(snapData.steps[0]?.stepId).toBe("echo");
       expect(snapData.steps[0]?.output).toEqual({ echoed: "world" });
+
+      // Standalone UI one-shot snapshot endpoint requires no Bearer token
+      const uiSnapRes = await app.request(`/workflows/api/runs/${trigData.runId}`);
+      expect(uiSnapRes.status).toBe(200);
+      const uiSnapData = (await uiSnapRes.json()) as {
+        ok: boolean;
+        run: { runId: string; status: string };
+        steps: Array<{ stepId: string }>;
+      };
+      expect(uiSnapData.ok).toBe(true);
+      expect(uiSnapData.run.runId).toBe(trigData.runId);
+      expect(uiSnapData.run.status).toBe("completed");
+      expect(uiSnapData.steps[0]?.stepId).toBe("echo");
+
+      const uiMissingRes = await app.request("/workflows/api/runs/does-not-exist");
+      expect(uiMissingRes.status).toBe(404);
+
+      // Guard against SSE `done` -> `loadData(true)` reconnect loop on finished runs
+      expect(scriptMatch![1]).toContain("loadData(true, { reconnect: false })");
+      expect(scriptMatch![1]).toContain("/workflows/api/runs/");
     } finally {
       runsStore.close();
     }
