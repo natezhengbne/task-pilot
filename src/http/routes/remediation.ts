@@ -1,3 +1,4 @@
+import { existsSync, readdirSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ import {
 } from "../../domain/remediation-plan.ts";
 import {
   buildRemediationBranchName,
+  extractCopilotSummaryForPr,
   type RemediationVerificationResult,
   type StructuredRemediationOutput,
   type UpstreamTriageContext,
@@ -58,6 +60,43 @@ import {
   resolveRunId,
   saveRunArtifact,
 } from "../../shared/runs.ts";
+
+const STRAY_TEMP_DIR_RE = /^\.(?:taskpilot-lock-[a-z0-9._-]+|[a-z0-9._-]+-resolution)$/i;
+
+/**
+ * Removes untracked temporary lockfile-resolution directories that Copilot
+ * occasionally creates inside the repository (e.g. `.domutils-resolution/`,
+ * `.taskpilot-lock-*`) so they never pollute verification diffs or PR commits.
+ */
+async function cleanupStrayTempDirs(
+  workspacePath: string,
+  exec: CommandRunner,
+): Promise<string[]> {
+  if (!workspacePath || !existsSync(workspacePath)) return [];
+  let candidates: string[] = [];
+  try {
+    candidates = readdirSync(workspacePath, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && STRAY_TEMP_DIR_RE.test(entry.name))
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+  if (candidates.length === 0) return [];
+
+  const removed: string[] = [];
+  for (const name of candidates) {
+    // Only remove if completely untracked in git
+    const trackedRes = await exec(["git", "ls-files", "--", name], {
+      cwd: workspacePath,
+      timeoutMs: 10_000,
+    });
+    if (trackedRes.exitCode === 0 && !trackedRes.timedOut && !trackedRes.stdout.trim()) {
+      await rm(join(workspacePath, name), { recursive: true, force: true }).catch(() => {});
+      removed.push(name);
+    }
+  }
+  return removed;
+}
 
 export function formatVerifyEventMessage(
   result: RemediationVerificationResult,
@@ -179,6 +218,7 @@ export function createRemediationRoute(
     ciNoChecksGraceMs?: number;
     copilotSummary?: string | null;
     upstreamContext?: UpstreamTriageContext | null;
+    upstreamContexts?: UpstreamTriageContext[] | null;
     changedFiles?: string[];
     patchAttempt?: number;
     repoExec: CommandRunner;
@@ -220,6 +260,7 @@ export function createRemediationRoute(
       ciNoChecksGraceMs,
       copilotSummary,
       upstreamContext,
+      upstreamContexts,
       patchAttempt = 1,
       repoExec,
       abortScope,
@@ -444,6 +485,7 @@ export function createRemediationRoute(
           verification: reverify,
           copilotSummary: copilotSummary ?? null,
           upstreamContext: upstreamContext ?? null,
+          upstreamContexts: upstreamContexts ?? null,
           draft: true,
           dryRun: false,
           persist,
@@ -1344,6 +1386,7 @@ export function createRemediationRoute(
         ? body.ensureDepsInstalled
         : process.env.NODE_ENV !== "test";
     const persist = typeof body.persist === "boolean" ? body.persist : true;
+    const deferConsumerFallbacks = Boolean(body.deferConsumerFallbacks);
     const workspacesRoot =
       typeof body.workspacesRoot === "string" ? body.workspacesRoot : undefined;
 
@@ -1359,6 +1402,7 @@ export function createRemediationRoute(
         verifyDownstream: boolean;
         extraInstructions?: string;
         upstreamContext?: UpstreamTriageContext | null;
+        upstreamContexts?: UpstreamTriageContext[] | null;
       },
     ): Promise<Record<string, unknown>[]> => {
       activePlan = ws.plan;
@@ -1464,6 +1508,7 @@ export function createRemediationRoute(
         });
 
         abortScope.throwIfCancelled();
+        await cleanupStrayTempDirs(ws.workspacePath, repoExec);
         const verifyStartMs = performance.now();
         remediationStore?.updateRepo(runId, ws.plan.targetRepo, {
           plan: ws.plan,
@@ -1501,6 +1546,10 @@ export function createRemediationRoute(
           fallbackPlans.length > 0;
 
         let currentCredits = patch.creditsUsed || creditsUsed;
+        let effectiveCopilotSummary =
+          patch.ok && !patch.timedOut
+            ? patch.copilotOutput
+            : extractCopilotSummaryForPr(patch.copilotOutput);
 
         // Bounded AI Verify Rescue: whenever verification fails with a recoverable
         // `retry_patch` outcome (build/test/all-checks failure, partial lockfile
@@ -1558,6 +1607,10 @@ export function createRemediationRoute(
 
           if (rescue.outcome === "RECOVERED") {
             abortScope.throwIfCancelled();
+            await cleanupStrayTempDirs(ws.workspacePath, repoExec);
+            if (!patch.ok || patch.timedOut || !effectiveCopilotSummary.trim()) {
+              effectiveCopilotSummary = rescue.copilotOutput || rescue.summary;
+            }
             verify = await verifyRemediationWorkspace(
               {
                 runId,
@@ -1614,8 +1667,9 @@ export function createRemediationRoute(
                 remediationBranch: ws.remediationBranch,
                 baseBranch: ws.baseBranch,
                 verification: verify,
-                copilotSummary: patch.copilotOutput,
+                copilotSummary: effectiveCopilotSummary,
                 upstreamContext: opts.upstreamContext ?? null,
+                upstreamContexts: opts.upstreamContexts ?? null,
                 draft: true,
                 dryRun,
                 persist,
@@ -1716,8 +1770,9 @@ export function createRemediationRoute(
                 remediationBranch: ws.remediationBranch,
                 baseBranch: ws.baseBranch,
                 verification: verify,
-                copilotSummary: patch.copilotOutput,
+                copilotSummary: effectiveCopilotSummary,
                 upstreamContext: opts.upstreamContext ?? null,
+                upstreamContexts: opts.upstreamContexts ?? null,
                 draft: true,
                 dryRun,
                 persist,
@@ -1753,8 +1808,9 @@ export function createRemediationRoute(
               ciTimeoutMs,
               ciPollIntervalMs,
               ciNoChecksGraceMs,
-              copilotSummary: patch.copilotOutput,
+              copilotSummary: effectiveCopilotSummary,
               upstreamContext: opts.upstreamContext ?? null,
+              upstreamContexts: opts.upstreamContexts ?? null,
               changedFiles: verify.changedFiles,
               patchAttempt: patch.attempt || attempt,
               repoExec,
@@ -1833,11 +1889,15 @@ export function createRemediationRoute(
           };
 
           const consumerResults: Record<string, unknown>[] = [];
+          const deferredNewFallbackPlans: RemediationPlan[] = [];
           const immediateFallbackPlans: RemediationPlan[] = [];
 
           // If a consumer repo is already queued in workspaces.json for this run,
           // merge this fallback plan into that queued workspace instead of opening
-          // a second competing PR against the same repository.
+          // a second competing PR against the same repository. When
+          // `deferConsumerFallbacks` is enabled, newly discovered consumer fallbacks
+          // are also queued into workspaces.json so subsequent owned libraries can
+          // merge into them before a single consolidated PR is opened per consumer.
           const storedBatch = persist
             ? await readRunArtifactJson<{
                 workspaces?: StoredWorkspace[];
@@ -1893,8 +1953,60 @@ export function createRemediationRoute(
                 packageCount: mergedPlan.packageCount,
                 cveCount: mergedPlan.cveCount,
               });
+            } else if (deferConsumerFallbacks && storedBatch && persist) {
+              deferredNewFallbackPlans.push(fbPlan);
             } else {
               immediateFallbackPlans.push(fbPlan);
+            }
+          }
+
+          if (deferredNewFallbackPlans.length > 0 && storedBatch) {
+            const deferredBatch = await prepareRemediationWorkspacesBatch(
+              {
+                runId,
+                plans: deferredNewFallbackPlans,
+                reuseExisting: true,
+                installDeps: false,
+                workspacesRoot,
+                persist,
+              },
+              abortScope.exec,
+            );
+            abortScope.throwIfCancelled();
+
+            storedBatch.workspaces = storedBatch.workspaces ?? [];
+            for (const consumerWs of deferredBatch.workspaces) {
+              const queuedWs: StoredWorkspace = {
+                ...consumerWs,
+                deferredExtraInstructions: [upstreamNote],
+                deferredUpstreamContexts: [upstreamContext],
+              };
+              storedBatch.workspaces.push(queuedWs);
+              storedBatchUpdated = true;
+
+              remediationStore?.updateRepo(runId, queuedWs.targetRepo, {
+                plan: queuedWs.plan,
+                status: "prepared",
+                remediationBranch: queuedWs.remediationBranch,
+                currentStep: "prepare",
+              });
+              runsStore?.recordEvent(runId, {
+                scope: formatPlanTrackingKey(queuedWs.plan),
+                stepId: "plan",
+                status: "info",
+                message: `Queued consumer fallback from ${ws.targetRepo} (${queuedWs.plan.packageCount} pkg(s), ${queuedWs.plan.cveCount} CVE(s)) — waiting for remaining upstream libraries before opening 1 consolidated PR`,
+              });
+
+              consumerResults.push({
+                ok: true,
+                status: "deferred_to_consumer",
+                runId,
+                targetRepo: queuedWs.targetRepo,
+                remediationBranch: queuedWs.remediationBranch,
+                mergedFromUpstream: ws.targetRepo,
+                packageCount: queuedWs.plan.packageCount,
+                cveCount: queuedWs.plan.cveCount,
+              });
             }
           }
 
@@ -1926,6 +2038,7 @@ export function createRemediationRoute(
                 verifyDownstream: false,
                 extraInstructions: upstreamNote,
                 upstreamContext,
+                upstreamContexts: [upstreamContext],
               });
               consumerResults.push(...sub);
             }
@@ -1997,12 +2110,13 @@ export function createRemediationRoute(
       abortScope.throwIfCancelled();
       const deferredInstructions =
         workspace.deferredExtraInstructions?.filter(Boolean).join("\n\n") || undefined;
-      const deferredUpstream = workspace.deferredUpstreamContexts?.[0] ?? null;
+      const deferredUpstreams = workspace.deferredUpstreamContexts ?? [];
       const results = await executeSingleWorkspace(workspace, {
-        allowConsumerFallback: true,
+        allowConsumerFallback: workspace.plan.ownership === "owned-library",
         verifyDownstream,
         extraInstructions: deferredInstructions,
-        upstreamContext: deferredUpstream,
+        upstreamContext: deferredUpstreams[0] ?? null,
+        upstreamContexts: deferredUpstreams.length > 0 ? deferredUpstreams : null,
       });
       const failed = results.filter(
         (r) => r.ok === false || r.status === "failed",

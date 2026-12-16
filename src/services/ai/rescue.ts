@@ -312,7 +312,7 @@ export async function runGenericAiRescue(
   const persist = input.persist ?? true;
   const cwd = input.cwd?.trim() || process.cwd();
   const timeoutMs =
-    input.timeoutMs ?? Math.min(getDefaultCopilotTimeoutMs(), 300_000);
+    input.timeoutMs ?? Math.min(getDefaultCopilotTimeoutMs(), 600_000);
 
   const prompt = buildGenericAiRescuePrompt({
     domain: input.domain,

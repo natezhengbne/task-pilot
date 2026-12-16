@@ -441,6 +441,7 @@ export interface DraftPrBodyInput {
   verification?: RemediationVerificationResult | null;
   copilotSummary?: string | null;
   upstreamContext?: UpstreamTriageContext | null;
+  upstreamContexts?: UpstreamTriageContext[] | null;
 }
 
 const VALID_OUTCOME_STATUS_SET = new Set<string>(REMEDIATION_OUTCOME_STATUSES);
@@ -582,6 +583,17 @@ export function extractCopilotSummaryForPr(raw: string, maxLen = 4000): string {
     lines.pop();
   }
 
+  // Drop trailing Copilot CLI abort/cancellation noise when a timed-out process was killed
+  while (
+    lines.length > 0 &&
+    (lines[lines.length - 1]!.trim() === "" ||
+      /^(?:Exiting[….]*|●\s*Operation cancelled by user|✗\s*Read shell output.*Operation aborted by user)/i.test(
+        lines[lines.length - 1]!.trim(),
+      ))
+  ) {
+    lines.pop();
+  }
+
   let body = lines.join("\n").trim();
 
   // If raw output contains `$ Shell ...` tool-call trace blocks, keep only the final summary after the last block
@@ -595,7 +607,17 @@ export function extractCopilotSummaryForPr(raw: string, maxLen = 4000): string {
     const afterShell = lines.slice(summaryStart).join("\n").trim();
     if (afterShell.length > 0) {
       body = afterShell;
+    } else if (/Operation (?:aborted|cancelled) by user/i.test(raw)) {
+      // Timed-out/cancelled session had no final summary after its last shell command
+      return "";
     }
+  }
+
+  if (
+    !body ||
+    /^(?:(?:✗\s*Read shell output.*|●\s*Operation cancelled by user|Exiting[….]*)\s*)+$/i.test(body)
+  ) {
+    return "";
   }
 
   if (body.length <= maxLen) return body;
@@ -614,6 +636,7 @@ export function buildDraftPrBody(input: DraftPrBodyInput): string {
     verification,
     copilotSummary,
     upstreamContext,
+    upstreamContexts,
   } = input;
   const lines: string[] = [];
 
@@ -698,33 +721,64 @@ export function buildDraftPrBody(input: DraftPrBodyInput): string {
     }
   }
 
-  if (upstreamContext?.repository?.trim()) {
+  const allUpstreamContexts: UpstreamTriageContext[] = [];
+  const seenUpstreamRepos = new Set<string>();
+  for (const ctx of [...(upstreamContexts ?? []), ...(upstreamContext ? [upstreamContext] : [])]) {
+    const repo = ctx?.repository?.trim();
+    if (!repo) continue;
+    const key = repo.toLowerCase();
+    if (seenUpstreamRepos.has(key)) continue;
+    seenUpstreamRepos.add(key);
+    allUpstreamContexts.push(ctx);
+  }
+
+  if (allUpstreamContexts.length === 1) {
+    const ctx = allUpstreamContexts[0]!;
     lines.push("");
     lines.push("## Upstream Triage Context");
     lines.push("");
     lines.push(
-      `This consumer remediation was triggered after evaluating upstream owned-library \`${upstreamContext.repository.trim()}\`:`,
+      `This consumer remediation was triggered after evaluating upstream owned-library \`${ctx.repository.trim()}\`:`,
     );
     lines.push("");
-    lines.push(`- **Upstream Repository**: \`${upstreamContext.repository.trim()}\``);
-    if (upstreamContext.status?.trim()) {
-      lines.push(`- **Decision Status**: \`${upstreamContext.status.trim()}\``);
+    lines.push(`- **Upstream Repository**: \`${ctx.repository.trim()}\``);
+    if (ctx.status?.trim()) {
+      lines.push(`- **Decision Status**: \`${ctx.status.trim()}\``);
     }
-    if (upstreamContext.reason?.trim()) {
-      lines.push(`- **Rationale**: ${upstreamContext.reason.trim()}`);
+    if (ctx.reason?.trim()) {
+      lines.push(`- **Rationale**: ${ctx.reason.trim()}`);
     }
-    if (upstreamContext.copilotSummary?.trim()) {
-      const formattedUpstream = extractCopilotSummaryForPr(
-        upstreamContext.copilotSummary,
-      );
-      if (
-        formattedUpstream &&
-        formattedUpstream.trim() !== upstreamContext.reason?.trim()
-      ) {
+    if (ctx.copilotSummary?.trim()) {
+      const formattedUpstream = extractCopilotSummaryForPr(ctx.copilotSummary);
+      if (formattedUpstream && formattedUpstream.trim() !== ctx.reason?.trim()) {
         lines.push("");
         lines.push("### Upstream Analysis");
         lines.push("");
         lines.push(formattedUpstream);
+      }
+    }
+  } else if (allUpstreamContexts.length > 1) {
+    lines.push("");
+    lines.push("## Upstream Triage Context");
+    lines.push("");
+    lines.push(
+      `This consolidated consumer remediation combines fallbacks from ${allUpstreamContexts.length} upstream owned libraries (${allUpstreamContexts.map((c) => `\`${c.repository.trim()}\``).join(", ")}):`,
+    );
+    for (const ctx of allUpstreamContexts) {
+      lines.push("");
+      lines.push(`### \`${ctx.repository.trim()}\``);
+      if (ctx.status?.trim()) {
+        lines.push(`- **Decision Status**: \`${ctx.status.trim()}\``);
+      }
+      if (ctx.reason?.trim()) {
+        lines.push(`- **Rationale**: ${ctx.reason.trim()}`);
+      }
+      if (ctx.copilotSummary?.trim()) {
+        const formattedUpstream = extractCopilotSummaryForPr(ctx.copilotSummary);
+        if (formattedUpstream && formattedUpstream.trim() !== ctx.reason?.trim()) {
+          lines.push("");
+          lines.push(formattedUpstream);
+        }
       }
     }
   }

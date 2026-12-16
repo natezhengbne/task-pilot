@@ -326,13 +326,19 @@ export const wizRemediationWorkflow: WorkflowDefinition<WizRemediationParams> = 
             error?: string;
           }> = [];
 
-          for (const targetRepo of targetRepos) {
+          const repoQueue = [...targetRepos];
+          const queuedRepoKeys = new Set(
+            repoQueue.map((r) => r.trim().toLowerCase()),
+          );
+
+          for (let i = 0; i < repoQueue.length; i += 1) {
+            const targetRepo = repoQueue[i]!;
             ctx.throwIfCancelled();
             const res = await ctx.callEndpoint<Record<string, unknown>>(
               "/api/remediation/run-repo",
               {
                 method: "POST",
-                timeoutMs: 1_800_000,
+                timeoutMs: 3_600_000,
                 allowErrorStatus: true,
                 body: {
                   runId: ctx.runId,
@@ -343,6 +349,7 @@ export const wizRemediationWorkflow: WorkflowDefinition<WizRemediationParams> = 
                   enableAiRescue: params.enable_ai_rescue,
                   rescueCreditBudget: params.rescue_credit_budget,
                   verifyDownstream: params.verify_downstream,
+                  deferConsumerFallbacks: true,
                   checkPrCi: false,
                 },
               },
@@ -355,6 +362,18 @@ export const wizRemediationWorkflow: WorkflowDefinition<WizRemediationParams> = 
               const candidates =
                 nestedResults.length > 0 ? nestedResults : [res.data];
               for (const item of candidates) {
+                if (
+                  item.status === "deferred_to_consumer" &&
+                  typeof item.targetRepo === "string" &&
+                  item.targetRepo.trim()
+                ) {
+                  const deferredRepo = item.targetRepo.trim();
+                  const key = deferredRepo.toLowerCase();
+                  if (!queuedRepoKeys.has(key)) {
+                    queuedRepoKeys.add(key);
+                    repoQueue.push(deferredRepo);
+                  }
+                }
                 const prUrl =
                   typeof item.prUrl === "string" ? item.prUrl.trim() : "";
                 const itemDryRun = item.dryRun === true;
@@ -387,7 +406,7 @@ export const wizRemediationWorkflow: WorkflowDefinition<WizRemediationParams> = 
           }
 
           return {
-            total: targetRepos.length,
+            total: repoQueue.length,
             succeeded: results.filter((r) => r.ok).length,
             failed: results.filter((r) => !r.ok).length,
             createdPrCount: createdPrTargets.length,

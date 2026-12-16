@@ -187,7 +187,7 @@ export function getDefaultCopilotTimeoutMs(): number {
       return Math.floor(parsed);
     }
   }
-  return 600_000;
+  return 1_200_000;
 }
 
 function createLineLogger(prefix: string): {

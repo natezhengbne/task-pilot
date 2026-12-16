@@ -708,4 +708,54 @@ describe("domain/remediation", () => {
       ),
     ).toBe("acme-org__demo-monorepo__services__mock-api");
   });
+
+  test("extractCopilotSummaryForPr returns empty string for timed-out/cancelled CLI traces", () => {
+    const cancelledOutput = [
+      " $ Shell Generate a clean dependency resolution in a temporary directory 1 line… 2m 8s",
+      "   mkdir -p .domutils-resolution && npm install --prefix .domutils-resolution --package-lock-only",
+      "",
+      " ✗ Read shell output Waiting up to 120 seconds for command output Operation aborted by user   1m 14s",
+      "",
+      " ● Operation cancelled by user",
+      "",
+      "Exiting…",
+      "",
+      "Changes    +18 -2",
+      "AI Credits 7.82 (10m 51s)",
+    ].join("\n");
+
+    expect(extractCopilotSummaryForPr(cancelledOutput)).toBe("");
+  });
+
+  test("buildDraftPrBody renders multiple deduplicated upstreamContexts cleanly", () => {
+    const body = buildDraftPrBody({
+      plan: samplePlan,
+      baseBranch: "develop",
+      remediationBranch: "fix/vuln-batch-2pkgs-12345678",
+      upstreamContexts: [
+        {
+          repository: "acme-org/ux-core",
+          status: "NO_UPSTREAM_FIX_AVAILABLE",
+          reason: "No upstream parent release fixes domutils.",
+        },
+        {
+          repository: "acme-org/ux-shell",
+          status: "NO_UPSTREAM_FIX_AVAILABLE",
+          reason: "Published ux-core tooling still requires domutils 2.x/3.x.",
+        },
+        {
+          repository: "acme-org/ux-core",
+          status: "NO_UPSTREAM_FIX_AVAILABLE",
+          reason: "Duplicate entry should be ignored.",
+        },
+      ],
+    });
+
+    expect(body).toContain(
+      "combines fallbacks from 2 upstream owned libraries (`acme-org/ux-core`, `acme-org/ux-shell`)",
+    );
+    expect(body).toContain("### `acme-org/ux-core`");
+    expect(body).toContain("### `acme-org/ux-shell`");
+    expect(body).not.toContain("Duplicate entry should be ignored.");
+  });
 });

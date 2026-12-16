@@ -24,6 +24,7 @@ export interface CreateDraftPrInput {
   verification?: RemediationVerificationResult | null;
   copilotSummary?: string | null;
   upstreamContext?: UpstreamTriageContext | null;
+  upstreamContexts?: UpstreamTriageContext[] | null;
   draft?: boolean;
   dryRun?: boolean;
   persist?: boolean;
@@ -191,6 +192,7 @@ export async function createRemediationDraftPr(
     verification: input.verification,
     copilotSummary: input.copilotSummary,
     upstreamContext: input.upstreamContext,
+    upstreamContexts: input.upstreamContexts,
   });
   const adapted = await adaptPrConventionsWithAi({
     workspacePath: input.workspacePath,

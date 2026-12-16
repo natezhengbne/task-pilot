@@ -401,4 +401,105 @@ describe("workflow/engine & wiz-remediation", () => {
       runsStore.close();
     }
   });
+
+  test("wiz-remediation enqueues deferred consumer fallbacks once after all owned libraries finish", async () => {
+    const runsStore = new RunsStore(":memory:");
+    const runRepoCalls: Array<{ targetRepo: unknown; deferConsumerFallbacks: unknown }> = [];
+
+    const mockInvoker: EndpointInvoker = async (req) => {
+      const url = new URL(req.url);
+      const body = (await req.json()) as Record<string, unknown>;
+
+      if (url.pathname === "/api/vulnerabilities/ingest") {
+        return jsonResponse({ ok: true, runId: body.runId, findings: [{ id: "f1" }] });
+      }
+      if (url.pathname === "/api/vulnerabilities/plan") {
+        return jsonResponse({
+          ok: true,
+          runId: body.runId,
+          targetRepos: ["acme/ux-core", "acme/ux-shell"],
+          summary: { planCount: 2 },
+        });
+      }
+      if (url.pathname === "/api/preflight") {
+        return jsonResponse({ ok: true, passed: true });
+      }
+      if (url.pathname === "/api/remediation/workspaces/prepare") {
+        return jsonResponse({
+          ok: true,
+          runId: body.runId,
+          preparedCount: 2,
+          targetRepos: ["acme/ux-core", "acme/ux-shell"],
+        });
+      }
+      if (url.pathname === "/api/remediation/run-repo") {
+        runRepoCalls.push({
+          targetRepo: body.targetRepo,
+          deferConsumerFallbacks: body.deferConsumerFallbacks,
+        });
+        if (body.targetRepo === "acme/ux-core" || body.targetRepo === "acme/ux-shell") {
+          return jsonResponse({
+            ok: true,
+            targetRepo: body.targetRepo,
+            results: [
+              {
+                ok: true,
+                status: "deferred_to_consumer",
+                targetRepo: "acme/ux-embedded-guidance-settings",
+                mergedFromUpstream: body.targetRepo,
+              },
+            ],
+          });
+        }
+        return jsonResponse({
+          ok: true,
+          targetRepo: body.targetRepo,
+          prUrl: "https://github.com/acme/ux-embedded-guidance-settings/pull/101",
+        });
+      }
+      if (url.pathname === "/api/remediation/check-ci") {
+        return jsonResponse({
+          ok: true,
+          targetRepo: body.targetRepo,
+          prUrl: body.prUrl,
+          ciChecks: { status: "passed", ok: true },
+          ciRepairAttempts: 0,
+        });
+      }
+      if (url.pathname === "/api/remediation/finalize") {
+        return jsonResponse({ ok: true, runId: body.runId, status: "completed" });
+      }
+      return jsonResponse({ ok: false, error: "unexpected" }, 404);
+    };
+
+    try {
+      const engine = new WorkflowEngine({
+        runsStore,
+        invokeEndpoint: mockInvoker,
+        enableLogging: false,
+      });
+      engine.register(wizRemediationWorkflow);
+
+      const { run } = engine.trigger({
+        workflowId: "wiz-remediation",
+        triggerSource: "ui",
+        params: {
+          report_path: "202612.16.json",
+          phase: "Phase 3 - Full Remediation + Draft PR",
+        },
+      });
+
+      const finalRun = await engine.waitForRun(run.runId);
+      expect(finalRun?.status).toBe("completed");
+
+      // Both owned libraries defer to the same consumer, which is executed exactly ONCE at the end
+      expect(runRepoCalls).toEqual([
+        { targetRepo: "acme/ux-core", deferConsumerFallbacks: true },
+        { targetRepo: "acme/ux-shell", deferConsumerFallbacks: true },
+        { targetRepo: "acme/ux-embedded-guidance-settings", deferConsumerFallbacks: true },
+      ]);
+    } finally {
+      runsStore.close();
+    }
+  });
 });
